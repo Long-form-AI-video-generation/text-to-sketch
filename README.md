@@ -274,34 +274,21 @@ For the 44,000-sketch server run with RDP fixed at exactly 2 pixels, use a
 fresh build ID and set `--n-sketches 44000`, `--rdp-epsilon 2.0`, and
 `--max-geometry-error 2.0` in the pipeline command above.
 
-Convert a separate long-sequence checkpoint. TensorFlow is needed only for this command:
+Before training, [convert and verify the released checkpoint](models/sketchformer/PRETRAINED.md#verify-pretrained-parity)
+on the published dataset above. Review the five-bin baseline before relying
+on the long-sequence extension. Run the memory gate for the same model
+configuration and train with the **exact checkpoint that passed parity**:
 
 ```bash
-tts-convert-sketchformer-checkpoint \
-  --experiment anime_tok_dict_long \
-  --source weights/pretrained/sketch-transformer-tf2-cvpr_tform_tok_dict/weights/ckpt-12 \
-  --output weights/pretrained/sketchformer_tok_dict_4096_init.safetensors
-```
+CHECKPOINT="weights/pretrained/sketchformer_tok_dict_4096_identity.safetensors"
 
-Expected conversion output includes `missing_target_keys=0` and
-`initialized_long_sequence_keys=2`. The two initialized tensors are the
-zero-valued long-position residual; the original 200-position expander remains
-checkpoint exact.
-
-Run the server gates and curriculum training:
-
-```bash
 tts-train-sketchformer \
   --experiment anime_tok_dict_long \
   --data-root "${DATASET_ROOT}" \
+  --pretrained "${CHECKPOINT}" \
   --device cuda \
   --precision 16-mixed \
   --dry-run
-
-tts-check-sketchformer-parity \
-  --experiment anime_tok_dict_long \
-  --checkpoint weights/pretrained/sketchformer_tok_dict_4096_init.safetensors \
-  --device cpu
 
 tts-check-sketchformer-memory \
   --experiment anime_tok_dict_long \
@@ -312,6 +299,7 @@ tts-check-sketchformer-memory \
 tts-train-sketchformer \
   --experiment anime_tok_dict_long \
   --data-root "${DATASET_ROOT}" \
+  --pretrained "${CHECKPOINT}" \
   --device cuda \
   --precision 16-mixed
 ```

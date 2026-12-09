@@ -204,6 +204,7 @@ class CheckpointMappingTest(unittest.TestCase):
             self.assertEqual(
                 json.loads(identity["token_layout_json"]), token_config
             )
+            self.assertEqual(identity["original_token_dict_sha256"], hashlib.sha256(original.read_bytes()).hexdigest())
 
             report = SimpleNamespace(
                 converted_keys=["weight"], skipped_keys=[],
@@ -224,7 +225,7 @@ class CheckpointMappingTest(unittest.TestCase):
                 patch(
                     "scripts.sketchformer.convert_checkpoint.convert_tok_dict_tensorflow_state",
                     return_value=({"weight": torch.ones(1)}, report),
-                ),
+                ) as mapping,
                 patch.object(sys, "argv", [
                     "convert_checkpoint", "--source", "ckpt-1",
                     "--output", "converted.safetensors",
@@ -234,6 +235,15 @@ class CheckpointMappingTest(unittest.TestCase):
             ):
                 build.return_value.state_dict.return_value = {}
                 self.assertEqual(convert_main(), 0)
+                valid_bytes = output.read_bytes()
+                mapping.return_value = ({}, SimpleNamespace(missing_target_keys=["weight"]))
+                with self.assertRaisesRegex(ValueError, "missing required weights: weight"):
+                    convert_main()
+                self.assertEqual(output.read_bytes(), valid_bytes)
+                mapping.return_value = ({"weight": torch.tensor([float("nan")])}, report)
+                with self.assertRaisesRegex(ValueError, "non-finite weights: weight"):
+                    convert_main()
+                self.assertEqual(output.read_bytes(), valid_bytes)
             with safe_open(output, framework="pt", device="cpu") as archive:
                 self.assertEqual(archive.metadata(), identity)
 

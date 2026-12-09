@@ -77,11 +77,12 @@ Run the test suite before submitting:
 python -B -m unittest discover -s tests -v
 ```
 
-When your change affects long-sequence or parallel preprocessing behavior, run
-the relevant evaluation as well:
+For changes to long-sequence evaluation or parallel preprocessing, run the
+relevant CPU checks below. Real checkpoint evaluation is a separate workflow
+described in [Pretrained Sketchformer Assets](models/sketchformer/PRETRAINED.md).
 
 ```bash
-python -B evals/long_sequence_eval.py
+python -B -m unittest tests.test_long_sequence tests.test_pretrained_parity tests.test_long_sequence_eval
 python -B evals/parallel_preprocessing_eval.py
 ```
 

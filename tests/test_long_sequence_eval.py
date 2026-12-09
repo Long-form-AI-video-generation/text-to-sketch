@@ -10,7 +10,18 @@ import unittest
 import zlib
 from pathlib import Path
 
+import numpy as np
+import torch
+from safetensors.torch import save_file
+
+from evals.benchmark_common import (
+    BENCHMARK_SCHEMA_VERSION,
+    COMPARISON_SCHEMA_VERSION,
+    dataset_digest,
+    decoder_layout,
+)
 from evals.long_sequence_eval import LENGTH_DEFINITION, main
+from tests.dataset_fixture import write_token_build
 
 
 def png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -20,12 +31,14 @@ def png_chunk(kind: bytes, data: bytes) -> bytes:
     )
 
 
-PNG = (
-    b"\x89PNG\r\n\x1a\n"
-    + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
-    + png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
-    + png_chunk(b"IEND", b"")
-)
+def sample_png(sample_id: str) -> bytes:
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+        + png_chunk(b"tEXt", b"Sample ID\x00" + sample_id.encode("ascii"))
+        + png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
+        + png_chunk(b"IEND", b"")
+    )
 
 
 def sha(data: bytes) -> str:
@@ -39,34 +52,20 @@ class LongSequenceEvaluationTest(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.checkpoint = self.root / "weights.safetensors"
         self.codebook = self.root / "codebook.npy"
-        self.codebook.write_bytes(b"fixture codebook only")
-        size = 4
-        layout = {
-            "codebook_size": size,
-            "motion_token_offset": 1,
-            "pad_token_id": 0,
-            "sep_token_id": size + 1,
-            "sos_token_id": size + 2,
-            "eos_token_id": size + 3,
-            "vocab_size": size + 4,
-        }
+        np.save(self.codebook, np.zeros((4, 2), dtype=np.float32))
+        self.codebook_bytes = self.codebook.read_bytes()
+        self.layout = decoder_layout(4)
         metadata = {
             "source_tf_checkpoint_sha256": sha(b"original TF fixture"),
             "original_token_dict_sha256": sha(b"original dictionary fixture"),
             "codebook_sha256": sha(self.codebook.read_bytes()),
-            "token_layout_json": json.dumps(layout, sort_keys=True, separators=(",", ":")),
+            "token_layout_json": json.dumps(self.layout),
         }
-        header = json.dumps({
-            "__metadata__": metadata,
-            "tensor": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]},
-        }).encode()
-        self.checkpoint_bytes = struct.pack("<Q", len(header)) + header + bytes(4)
-        self.checkpoint.write_bytes(self.checkpoint_bytes)
+        save_file({"tensor": torch.zeros(1)}, str(self.checkpoint), metadata=metadata)
+        self.checkpoint_bytes = self.checkpoint.read_bytes()
         self.data = self.root / "data"
         self.data.mkdir()
-        dataset = b"fixture dataset only"
-        (self.data / "valid.npz").write_bytes(dataset)
-        files = {"valid.npz": sha(dataset)}
+        self.chunk = self.data / "versions/fixture/valid.npz"
         self.provenance = {
             "length_definition": LENGTH_DEFINITION,
             "split": "valid",
@@ -76,13 +75,23 @@ class LongSequenceEvaluationTest(unittest.TestCase):
             "checkpoint_load": {"strict": True, "missing_keys": [], "unexpected_keys": []},
             "codebook_sha256": sha(self.codebook.read_bytes()),
             "data_root": str(self.data),
-            "dataset_files": files,
-            "dataset_sha256": sha(json.dumps(files, sort_keys=True).encode()),
+            "dataset_build_id": "fixture",
+            "dataset_dictionary_fingerprint": sha(self.codebook_bytes),
+            "model_config": {
+                "max_seq_len": 4096,
+                "decoder_autoregressive": True,
+                "token_dictionary": self.layout,
+            },
+            "generation_length_policy": "fixed",
+            "max_generation_length": 4096,
+            "limit_batches": 1.0,
             "seed": 7,
+            "selection_seed": 17,
         }
         self.report_path = self.root / "heldout_report.json"
         self.output = self.root / "length_bins.json"
         self.teacher = []
+        self.samples = []
         self.running = []
         self.selection = []
         self.plot_dir = self.root / "heldout_plots"
@@ -90,23 +99,27 @@ class LongSequenceEvaluationTest(unittest.TestCase):
 
     def add_sample(self, length: int, *, eos: int = 1, hit: int = 0) -> None:
         sample_id = f"sample-{length}"
+        tokens = [6] + [1] * (length - 2) + [7]
+        self.samples.append((sample_id, tokens))
         shared = {
             "sample_id": sample_id,
-            "source_file": str(self.data / "valid.npz"),
+            "source_file": str(self.chunk),
             "source_index": len(self.teacher),
             "target_length": length,
             "length_bucket": (
                 "short" if length <= 512 else "medium" if length <= 1024
                 else "long" if length <= 2048 else "extended"
             ),
-            "target_sha256": sha(sample_id.encode()),
-            "stroke_count": 1,
+            "target_sha256": sha(np.asarray(tokens, dtype="<i8").tobytes()),
+            "stroke_count": int(length > 2),
         }
-        self.teacher.append({**shared, "tf_scored_tokens": length, "tf_token_accuracy": 0.6})
+        self.teacher.append({**shared, "tf_scored_tokens": length - 1, "tf_token_accuracy": 0.6})
         self.running.append({
             **shared,
             "eos_rate": float(eos),
             "max_length_hit": float(hit),
+            "generated_length": 2 if eos else 4096,
+            "generation_limit": 4096,
             "exact_match": 0.0,
             "token_accuracy": 0.5,
             "geometry_f1_2px": 0.4,
@@ -115,36 +128,58 @@ class LongSequenceEvaluationTest(unittest.TestCase):
             "sample_id": sample_id,
             "target_length": length,
             "length_bucket": self.running[-1]["length_bucket"],
+            "target_sha256": shared["target_sha256"],
         })
-        (self.plot_dir / f"reconstruction_{len(self.selection):03d}.png").write_bytes(PNG)
+        (self.plot_dir / f"reconstruction_{len(self.selection):03d}.png").write_bytes(sample_png(sample_id))
 
     def save(self) -> None:
-        (self.root / "heldout_teacher_forced_per_sample.jsonl").write_text(
-            "".join(json.dumps(row) + "\n" for row in self.teacher)
-        )
-        (self.root / "heldout_per_sample.jsonl").write_text(
-            "".join(json.dumps(row) + "\n" for row in self.running)
-        )
-        (self.root / "heldout_comparison_manifest.json").write_text(json.dumps({
-            "schema_version": 1,
-            "seed": 7,
+        if not self.chunk.is_file():
+            write_token_build(
+                self.data, "fixture", valid=self.samples,
+                dictionary_fingerprint=self.provenance["dataset_dictionary_fingerprint"],
+                token_layout=self.layout,
+            )
+        self.provenance["dataset_files"] = {
+            self.chunk.relative_to(self.data).as_posix(): sha(self.chunk.read_bytes()),
+        }
+        self.provenance["dataset_registry_sha256"] = sha(self.chunk.with_name("meta.npz").read_bytes())
+        self.provenance["dataset_sha256"] = dataset_digest(self.provenance)
+        tf_path = self.root / "heldout_teacher_forced_per_sample.jsonl"
+        fr_path = self.root / "heldout_per_sample.jsonl"
+        manifest_path = self.root / "heldout_comparison_manifest.json"
+        tf_path.write_text("".join(json.dumps(row) + "\n" for row in self.teacher))
+        fr_path.write_text("".join(json.dumps(row) + "\n" for row in self.running))
+        manifest_path.write_text(json.dumps({
+            "schema_version": COMPARISON_SCHEMA_VERSION,
+            "seed": self.provenance["selection_seed"],
             "length_definition": LENGTH_DEFINITION,
             "dataset_sha256": self.provenance["dataset_sha256"],
             "samples": self.selection,
         }))
         self.report_path.write_text(json.dumps({
-            "schema_version": 2,
+            "schema_version": BENCHMARK_SCHEMA_VERSION,
             "provenance": self.provenance,
             "teacher_forced": {
                 "mode": "teacher-forced",
                 "total_samples": len(self.teacher),
-                "per_sample_path": "heldout_teacher_forced_per_sample.jsonl",
+                "per_sample_path": tf_path.name,
+                "per_sample_sha256": sha(tf_path.read_bytes()),
             },
             "free_running": {
                 "mode": "free-running",
                 "total_samples": len(self.running),
-                "per_sample_path": "heldout_per_sample.jsonl",
-                "comparison_manifest_path": "heldout_comparison_manifest.json",
+                "per_sample_path": fr_path.name,
+                "per_sample_sha256": sha(fr_path.read_bytes()),
+                "comparison_manifest_path": manifest_path.name,
+                "comparison_manifest_sha256": sha(manifest_path.read_bytes()),
+                "comparison_plots": [
+                    {
+                        "sample_id": row["sample_id"],
+                        "path": f"heldout_plots/reconstruction_{index:03d}.png",
+                        "sha256": sha(sample_png(row["sample_id"])),
+                    }
+                    for index, row in enumerate(self.selection, 1)
+                ],
             },
         }))
 
@@ -156,8 +191,8 @@ class LongSequenceEvaluationTest(unittest.TestCase):
         ])
 
     def test_all_bin_boundaries_completion_geometry_and_saved_plot(self) -> None:
-        for length in (1, 200, 201, 512, 513, 1024, 1025, 2048, 2049, 4096):
-            self.add_sample(length, eos=int(length % 2 == 0), hit=int(length % 2 != 0))
+        for index, length in enumerate((2, 200, 201, 512, 513, 1024, 1025, 2048, 2049, 4096)):
+            self.add_sample(length, eos=int(index % 2 == 0), hit=int(index % 2 != 0))
         self.save()
         self.assertEqual(self.run_cli(), 0)
         report = json.loads(self.output.read_text())
@@ -184,7 +219,6 @@ class LongSequenceEvaluationTest(unittest.TestCase):
         self.save()
         teacher_only = json.loads(self.report_path.read_text())
         del teacher_only["free_running"]
-        del teacher_only["provenance"]["codebook_sha256"]  # TF-only benchmark does not load codebook.
         self.report_path.write_text(json.dumps(teacher_only))
         manifest_path = self.root / "five_bins_manifest.json"
         self.assertEqual(main([
@@ -194,7 +228,7 @@ class LongSequenceEvaluationTest(unittest.TestCase):
             "--prepare-comparison-manifest",
         ]), 0)
         manifest = json.loads(manifest_path.read_text())
-        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["schema_version"], COMPARISON_SCHEMA_VERSION)
         self.assertEqual(manifest["seed"], 7)
         self.assertEqual(manifest["length_definition"], LENGTH_DEFINITION)
         self.assertEqual(manifest["dataset_sha256"], self.provenance["dataset_sha256"])
@@ -246,13 +280,14 @@ class LongSequenceEvaluationTest(unittest.TestCase):
         self.codebook.write_bytes(b"wrong dictionary")
         self.assertEqual(self.run_cli(), 2)
         self.assertFalse(self.output.exists())
-        self.codebook.write_bytes(b"fixture codebook only")
+        self.codebook.write_bytes(self.codebook_bytes)
         self.checkpoint.write_bytes(b"wrong checkpoint")
         self.assertEqual(self.run_cli(), 2)
         self.checkpoint.write_bytes(self.checkpoint_bytes)
-        (self.data / "valid.npz").write_bytes(b"changed dataset")
+        original = self.chunk.read_bytes()
+        self.chunk.write_bytes(b"changed dataset")
         self.assertEqual(self.run_cli(), 2)
-        (self.data / "valid.npz").write_bytes(b"fixture dataset only")
+        self.chunk.write_bytes(original)
         (self.plot_dir / "reconstruction_001.png").unlink()
         self.assertEqual(self.run_cli(), 2)
         self.assertFalse(self.output.exists())
@@ -293,6 +328,37 @@ class LongSequenceEvaluationTest(unittest.TestCase):
         self.report_path.write_text(json.dumps(report))
         self.assertEqual(self.run_cli(), 2)
         self.assertFalse(self.output.exists())
+
+    def test_rejects_unfixed_budget_and_the_inference_seed_as_plot_seed(self) -> None:
+        self.add_sample(200)
+        self.provenance["generation_length_policy"] = "batch-longest-target"
+        self.provenance["max_generation_length"] = None
+        self.save()
+        self.assertEqual(self.run_cli(), 2)
+        self.provenance["generation_length_policy"] = "fixed"
+        self.provenance["max_generation_length"] = 200
+        self.running[0]["generation_limit"] = 200
+        self.save()
+        report = json.loads(self.report_path.read_text())
+        report["provenance"]["selection_seed"] = self.provenance["seed"]
+        self.report_path.write_text(json.dumps(report))
+        self.assertEqual(self.run_cli(), 2)
+        report["provenance"]["selection_seed"] = self.provenance["selection_seed"]
+        report["provenance"]["model_config"]["max_seq_len"] = 100
+        self.report_path.write_text(json.dumps(report))
+        self.assertEqual(self.run_cli(), 2)
+        self.assertFalse(self.output.exists())
+
+    def test_pending_active_pointer_cannot_override_the_archived_registry(self) -> None:
+        self.add_sample(200)
+        self.save()
+        active = self.data / "meta.npz"
+        with np.load(active) as archive:
+            override = dict(archive)
+        override["dictionary_fingerprint"] = sha(b"other active dictionary")
+        np.savez(active, **override)
+        self.assertEqual(self.run_cli(), 1)
+        self.assertTrue(self.output.is_file())
 
 
 if __name__ == "__main__":

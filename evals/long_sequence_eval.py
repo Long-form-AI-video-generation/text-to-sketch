@@ -12,7 +12,6 @@ quality or claim TensorFlow parity.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import math
 import re
@@ -26,7 +25,26 @@ from safetensors import SafetensorError, safe_open
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-LENGTH_DEFINITION = "non-padding model input tokens, including SOS and EOS"
+if __package__ in (None, ""):
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from dataloaders.dataset_snapshot import DatasetSnapshot
+from dataloaders.transforms import TokenSequenceTransform
+from evals.benchmark_common import (
+    BENCHMARK_SCHEMA_VERSION,
+    COMPARISON_SCHEMA_VERSION,
+    LENGTH_DEFINITION,
+    BenchmarkTokenTransform,
+    comparison_sample,
+    dataset_digest,
+    dataset_file_hashes,
+    decoder_layout,
+    dictionary_layout,
+    file_sha256,
+    length_bucket,
+    sample_rank,
+    target_identity,
+)
 BINS = ((1, 200), (201, 512), (513, 1024), (1025, 2048), (2049, 4096))
 
 
@@ -72,19 +90,12 @@ def _sha(value: Any, label: str) -> str:
     return value
 
 
-def _file_hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _validate_png(path: Path) -> None:
-    """Require a complete PNG plot rather than an empty or renamed artifact."""
+def _validate_png(path: Path, sample_id: str) -> None:
+    """Require a complete PNG plot produced for the selected sample."""
     with Image.open(path) as image:
         if image.format != "PNG":
             raise ValueError(f"Not a PNG comparison image: {path}")
+        _require(image.info.get("Sample ID") == sample_id, f"PNG sample identity mismatch: {path}")
         image.verify()
 
 
@@ -92,14 +103,23 @@ def _read_json(path: Path) -> dict[str, Any]:
     return _object(json.loads(path.read_text(encoding="utf-8")), str(path))
 
 
-def _artifact(report_path: Path, name: Any) -> Path:
+def _artifact(
+    report_path: Path, name: Any, expected_sha: Any, *, nested: bool = False
+) -> Path:
+    _require(isinstance(name, str) and bool(name), "Missing benchmark artifact path")
+    relative = Path(name)
     _require(
-        isinstance(name, str) and name not in ("", ".", "..")
-        and Path(name).name == name,
-        "Benchmark artifact paths must be filenames beside the report",
+        not relative.is_absolute() and ".." not in relative.parts
+        and relative != Path(".") and (nested or len(relative.parts) == 1),
+        "Benchmark artifact paths must be relative to the report directory",
     )
-    path = report_path.parent / name
+    path = (report_path.parent / relative).resolve()
+    _require(path.is_relative_to(report_path.parent), "Benchmark artifact is outside the report directory")
     _require(path.is_file(), f"Missing benchmark artifact: {path}")
+    _require(
+        file_sha256(path) == _sha(expected_sha, f"{name} SHA-256"),
+        f"Benchmark artifact hash mismatch: {path}",
+    )
     return path
 
 
@@ -122,7 +142,7 @@ def _records(path: Path) -> dict[str, dict[str, Any]]:
     return by_id
 
 
-def _checkpoint_metadata(path: Path) -> dict[str, Any]:
+def _checkpoint_layout(path: Path, codebook_hash: str) -> dict[str, int]:
     _require(
         path.suffix == ".safetensors",
         "Pretrained assessment requires a converted, identity-labelled .safetensors checkpoint",
@@ -135,32 +155,22 @@ def _checkpoint_metadata(path: Path) -> dict[str, Any]:
     metadata = _object(metadata, "checkpoint identity metadata")
     _sha(metadata.get("source_tf_checkpoint_sha256"), "source_tf_checkpoint_sha256")
     _sha(metadata.get("original_token_dict_sha256"), "original_token_dict_sha256")
-    _sha(metadata.get("codebook_sha256"), "checkpoint codebook_sha256")
+    _require(
+        _sha(metadata.get("codebook_sha256"), "checkpoint codebook_sha256") == codebook_hash,
+        "Checkpoint was converted with a different codebook",
+    )
     layout_json = metadata.get("token_layout_json")
     _require(isinstance(layout_json, str), "Checkpoint lacks token layout identity")
     layout = _object(json.loads(layout_json), "checkpoint token_layout_json")
     size = _integer(layout.get("codebook_size"), "codebook_size", minimum=1)
     _require(
-        layout == {
-            "codebook_size": size,
-            "motion_token_offset": 1,
-            "pad_token_id": 0,
-            "sep_token_id": size + 1,
-            "sos_token_id": size + 2,
-            "eos_token_id": size + 3,
-            "vocab_size": size + 4,
-        },
+        layout == decoder_layout(size),
         "Checkpoint token layout is not the released dictionary layout",
     )
-    return metadata
+    return layout
 
 
-def _verify_provenance(
-    provenance: dict[str, Any],
-    codebook_path: Path,
-    *,
-    require_codebook_record: bool = True,
-) -> None:
+def _verify_provenance(provenance: dict[str, Any], codebook_path: Path) -> DatasetSnapshot:
     _require(
         provenance.get("length_definition") == LENGTH_DEFINITION,
         "Unsupported benchmark length definition",
@@ -185,43 +195,125 @@ def _verify_provenance(
     checkpoint_path = PROJECT_ROOT / checkpoint
     _require(checkpoint_path.is_file(), f"Missing checkpoint: {checkpoint_path}")
     _require(
-        _file_hash(checkpoint_path) == _sha(provenance.get("checkpoint_sha256"), "checkpoint_sha256"),
+        file_sha256(checkpoint_path) == _sha(provenance.get("checkpoint_sha256"), "checkpoint_sha256"),
         "Checkpoint hash does not match benchmark provenance",
     )
     _require(codebook_path.is_file(), f"Missing codebook: {codebook_path}")
-    codebook_hash = _file_hash(codebook_path)
-    metadata = _checkpoint_metadata(checkpoint_path)
+    codebook_hash = file_sha256(codebook_path)
     _require(
-        metadata["codebook_sha256"] == codebook_hash,
-        "Checkpoint was converted with a different codebook",
+        codebook_hash == _sha(provenance.get("codebook_sha256"), "codebook_sha256"),
+        "Codebook hash does not match benchmark provenance",
     )
-    if require_codebook_record:
-        _require(
-            codebook_hash == _sha(provenance.get("codebook_sha256"), "codebook_sha256"),
-            "Codebook hash does not match benchmark provenance",
-        )
-    files = _object(provenance.get("dataset_files"), "dataset_files")
-    _require(bool(files), "Missing held-out dataset file hashes")
+    layout = _checkpoint_layout(checkpoint_path, codebook_hash)
+    model = _object(provenance.get("model_config"), "model_config")
+    _require(
+        model.get("token_dictionary") == layout and model.get("decoder_autoregressive") is True,
+        "Benchmark must use the checkpoint's autoregressive token layout",
+    )
+    _integer(model.get("max_seq_len"), "model_config.max_seq_len", minimum=2)
     data_root = provenance.get("data_root")
     _require(isinstance(data_root, str) and bool(data_root), "Missing dataset root")
-    root = PROJECT_ROOT / data_root
-    for name, expected in files.items():
-        _require(
-            isinstance(name, str) and Path(name).name == name and name not in (".", ".."),
-            "Invalid dataset filename",
-        )
-        path = root / name
-        _require(path.is_file(), f"Missing dataset file: {path}")
-        _require(
-            _file_hash(path) == _sha(expected, f"dataset_files[{name}]"),
-            f"Dataset file hash mismatch: {path}",
-        )
-    digest = hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
+    build_id = provenance.get("dataset_build_id")
     _require(
-        digest == _sha(provenance.get("dataset_sha256"), "dataset_sha256"),
+        isinstance(build_id, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", build_id) is not None,
+        "Invalid dataset build ID",
+    )
+    snapshot = DatasetSnapshot(PROJECT_ROOT / data_root, f"versions/{build_id}/meta.npz")
+    _require(
+        snapshot.published and snapshot.token_format and snapshot.metadata.get("build_id") == build_id,
+        "Benchmark does not identify a published token dataset build",
+    )
+    _require(
+        file_sha256(snapshot.metadata_path) == _sha(
+            provenance.get("dataset_registry_sha256"), "dataset_registry_sha256"
+        ),
+        "Dataset registry hash does not match benchmark provenance",
+    )
+    _require(
+        snapshot.metadata.get("dictionary_fingerprint") == codebook_hash
+        == _sha(provenance.get("dataset_dictionary_fingerprint"), "dataset_dictionary_fingerprint"),
+        "Published dataset dictionary fingerprint differs from the checkpoint/codebook",
+    )
+    _require(
+        dictionary_layout(snapshot.metadata) == layout,
+        "Published dataset token layout differs from the checkpoint",
+    )
+    files = _object(provenance.get("dataset_files"), "dataset_files")
+    _require(
+        files == dataset_file_hashes(snapshot.root, snapshot.resolve_files(provenance["split"])),
+        "Dataset file hashes differ from the registered split",
+    )
+    _require(
+        dataset_digest(provenance) == _sha(provenance.get("dataset_sha256"), "dataset_sha256"),
         "Dataset manifest hash mismatch",
     )
     _integer(provenance.get("seed"), "seed")
+    return snapshot
+
+
+def _verify_targets(
+    snapshot: DatasetSnapshot, provenance: dict[str, Any], *modes: dict[str, dict[str, Any]]
+) -> None:
+    """Reconstruct the exact non-padding model tokens from registered split rows."""
+    split = provenance["split"]
+    layout = provenance["model_config"]["token_dictionary"]
+    transform = BenchmarkTokenTransform(
+        TokenSequenceTransform(
+            split=split,
+            max_length=provenance["model_config"]["max_seq_len"],
+            truncate_long_sequences=False,
+            sos_token_id=layout["sos_token_id"],
+            sep_token_id=layout["sep_token_id"],
+            eos_token_id=layout["eos_token_id"],
+        ),
+        layout["pad_token_id"],
+    )
+    files = snapshot.resolve_files(split)
+    by_file: dict[str, dict[int, str]] = {str(path): {} for path in files}
+    for sample_id, row in modes[0].items():
+        source = row.get("source_file")
+        _require(
+            isinstance(source, str) and source in by_file,
+            f"Sample source is not in the registered split: {sample_id}",
+        )
+        index = _integer(row.get("source_index"), f"{sample_id}.source_index")
+        _require(index not in by_file[source], f"Duplicate split row: {sample_id}")
+        by_file[source][index] = sample_id
+
+    for path, sequences, ids in snapshot.iter_chunks(split, files):
+        for index, sample_id in by_file[str(path)].items():
+            _require(
+                index < len(sequences) and str(ids[index]) == sample_id,
+                f"Sample ID does not match the registered split row: {sample_id}",
+            )
+            tokens = transform({"tokens": sequences[index]})["tokens"]
+            identity = target_identity(tokens, layout["sep_token_id"])
+            for mode in modes:
+                row = mode[sample_id]
+                _require(
+                    row.get("source_file") == str(path)
+                    and _integer(row.get("source_index"), f"{sample_id}.source_index") == index
+                    and _integer(row.get("target_length"), f"{sample_id}.target_length") == identity["target_length"]
+                    and _integer(row.get("stroke_count"), f"{sample_id}.stroke_count") == identity["stroke_count"]
+                    and row.get("target_sha256") == identity["target_sha256"]
+                    and row.get("length_bucket") == length_bucket(identity["target_length"]),
+                    f"Target identity does not match the registered split row: {sample_id}",
+                )
+                if "target_tokens" in row:
+                    _require(
+                        row["target_tokens"] == tokens.tolist(),
+                        f"Saved target tokens do not match the registered split row: {sample_id}",
+                    )
+    limit = provenance.get("limit_batches")
+    _require(
+        type(limit) in (int, float) and math.isfinite(limit) and limit > 0,
+        "Invalid benchmark batch limit",
+    )
+    if type(limit) is float and limit == 1.0:
+        _require(
+            len(modes[0]) == int(snapshot.metadata[f"n_samples_{split}"]),
+            "A full-split benchmark must contain every registered sample",
+        )
 
 
 def _bin(length: int) -> str:
@@ -230,15 +322,6 @@ def _bin(length: int) -> str:
             return f"{low}-{high}"
     raise ValueError(f"Sample length outside supported range 1-4096: {length}")
 
-
-def _legacy_bucket(length: int) -> str:
-    if length <= 512:
-        return "short"
-    if length <= 1024:
-        return "medium"
-    if length <= 2048:
-        return "long"
-    return "extended"
 
 
 def prepare_comparison_manifest(
@@ -249,40 +332,26 @@ def prepare_comparison_manifest(
     output_path = output_path.resolve()
     benchmark = _read_json(benchmark_path)
     _require(
-        benchmark.get("schema_version") == 2
+        benchmark.get("schema_version") == BENCHMARK_SCHEMA_VERSION
         and set(benchmark) == {"schema_version", "provenance", "teacher_forced"},
         "Manifest preparation requires a teacher-forced-only benchmark",
     )
     provenance = _object(benchmark["provenance"], "provenance")
-    _verify_provenance(provenance, codebook_path.resolve(), require_codebook_record=False)
+    snapshot = _verify_provenance(provenance, codebook_path.resolve())
     teacher = _object(benchmark["teacher_forced"], "teacher_forced")
     _require(teacher.get("mode") == "teacher-forced", "Unsupported benchmark mode")
-    rows = _records(_artifact(benchmark_path, teacher.get("per_sample_path")))
+    rows = _records(_artifact(benchmark_path, teacher.get("per_sample_path"), teacher.get("per_sample_sha256")))
     _require(
         _integer(teacher.get("total_samples"), "teacher_forced.total_samples", minimum=1)
         == len(rows),
         "Reported sample count disagrees with teacher-forced JSONL",
     )
     groups: dict[str, list[dict[str, Any]]] = {f"{low}-{high}": [] for low, high in BINS}
-    source_root = PROJECT_ROOT / provenance["data_root"]
+    _verify_targets(snapshot, provenance, rows)
     for row in rows.values():
         sample_id = row["sample_id"]
         length = _integer(row.get("target_length"), f"{sample_id}.target_length", minimum=1)
         bucket = _bin(length)
-        _sha(row.get("target_sha256"), f"{sample_id}.target_sha256")
-        _require(
-            row.get("length_bucket") == _legacy_bucket(length),
-            f"Incorrect benchmark length bucket: {sample_id}",
-        )
-        source = row.get("source_file")
-        _require(
-            isinstance(source, str)
-            and (PROJECT_ROOT / source).resolve() == (source_root / Path(source).name).resolve()
-            and Path(source).name in provenance["dataset_files"],
-            f"Sample source is not in the hashed dataset: {sample_id}",
-        )
-        _integer(row.get("source_index"), f"{sample_id}.source_index")
-        _integer(row.get("stroke_count"), f"{sample_id}.stroke_count")
         _require(
             _integer(row.get("tf_scored_tokens"), "tf_scored_tokens", minimum=1) <= length,
             f"Invalid teacher-forced token count: {sample_id}",
@@ -291,22 +360,12 @@ def prepare_comparison_manifest(
         groups[bucket].append(row)
     seed = provenance["seed"]
     selection = [
-        {
-            "sample_id": winner["sample_id"],
-            "length_bucket": winner["length_bucket"],
-            "target_length": winner["target_length"],
-        }
+        comparison_sample(winner)
         for group in groups.values() if group
-        for winner in [min(
-            group,
-            key=lambda row: (
-                hashlib.sha256(f"{seed}:{row['sample_id']}".encode()).hexdigest(),
-                row["sample_id"],
-            ),
-        )]
+        for winner in [min(group, key=lambda row: sample_rank(row["sample_id"], seed))]
     ]
     manifest = {
-        "schema_version": 1,
+        "schema_version": COMPARISON_SCHEMA_VERSION,
         "seed": seed,
         "length_definition": LENGTH_DEFINITION,
         "dataset_sha256": provenance["dataset_sha256"],
@@ -327,21 +386,27 @@ def evaluate(
     codebook_path = codebook_path.resolve()
     output_path = output_path.resolve()
     benchmark = _read_json(benchmark_path)
-    _require(benchmark.get("schema_version") == 2, "Unsupported benchmark schema")
+    _require(benchmark.get("schema_version") == BENCHMARK_SCHEMA_VERSION, "Unsupported benchmark schema")
     _require(
         set(benchmark) == {"schema_version", "provenance", "teacher_forced", "free_running"},
         "Benchmark must contain both modes and no unsupported modes",
     )
     provenance = _object(benchmark["provenance"], "provenance")
-    _verify_provenance(provenance, codebook_path)
+    snapshot = _verify_provenance(provenance, codebook_path)
+    _require(
+        provenance.get("generation_length_policy") == "fixed",
+        "Length audit requires an explicit --max-generation-length",
+    )
+    cap = _integer(provenance.get("max_generation_length"), "max_generation_length", minimum=2)
+    _require(cap <= provenance["model_config"]["max_seq_len"], "Generation budget exceeds model capacity")
     tf = _object(benchmark["teacher_forced"], "teacher_forced")
     fr = _object(benchmark["free_running"], "free_running")
     _require(
         tf.get("mode") == "teacher-forced" and fr.get("mode") == "free-running",
         "Unsupported benchmark evaluation mode",
     )
-    tf_path = _artifact(benchmark_path, tf.get("per_sample_path"))
-    fr_path = _artifact(benchmark_path, fr.get("per_sample_path"))
+    tf_path = _artifact(benchmark_path, tf.get("per_sample_path"), tf.get("per_sample_sha256"))
+    fr_path = _artifact(benchmark_path, fr.get("per_sample_path"), fr.get("per_sample_sha256"))
     tf_rows, fr_rows = _records(tf_path), _records(fr_path)
     _require(
         _integer(tf.get("total_samples"), "teacher_forced.total_samples", minimum=1) == len(tf_rows)
@@ -349,38 +414,15 @@ def evaluate(
         "Reported sample counts disagree with JSONL artifacts",
     )
     _require(tf_rows.keys() == fr_rows.keys(), "Teacher-forced/free-running sample identities differ")
+    _verify_targets(snapshot, provenance, tf_rows, fr_rows)
 
     groups: dict[str, list[dict[str, Any]]] = {
         f"{low}-{high}": [] for low, high in BINS
     }
-    source_root = PROJECT_ROOT / provenance["data_root"]
     for sample_id, row in fr_rows.items():
         teacher = tf_rows[sample_id]
         length = _integer(row.get("target_length"), f"{sample_id}.target_length", minimum=1)
-        _require(
-            length == _integer(teacher.get("target_length"), f"{sample_id}.teacher_length", minimum=1)
-            and row.get("target_sha256") == teacher.get("target_sha256"),
-            f"Target identity differs between modes: {sample_id}",
-        )
-        _sha(row.get("target_sha256"), f"{sample_id}.target_sha256")
-        _require(
-            row.get("length_bucket") == teacher.get("length_bucket") == _legacy_bucket(length),
-            f"Incorrect benchmark length bucket: {sample_id}",
-        )
-        for key in ("source_file", "source_index", "stroke_count"):
-            _require(
-                key in row and row[key] == teacher.get(key),
-                f"Sample metadata differs between modes: {sample_id}.{key}",
-            )
-        _integer(row["source_index"], f"{sample_id}.source_index")
-        _integer(row["stroke_count"], f"{sample_id}.stroke_count")
-        source = row["source_file"]
-        _require(
-            isinstance(source, str)
-            and (PROJECT_ROOT / source).resolve() == (source_root / Path(source).name).resolve()
-            and Path(source).name in provenance["dataset_files"],
-            f"Sample source is not in the hashed dataset: {sample_id}",
-        )
+        _require(length <= cap, f"Generation budget is shorter than target: {sample_id}")
         _require(
             _integer(teacher.get("tf_scored_tokens"), f"{sample_id}.tf_scored_tokens", minimum=1)
             <= length,
@@ -392,21 +434,42 @@ def evaluate(
         eos = _flag(row.get("eos_rate"), f"{sample_id}.eos_rate")
         hit = _flag(row.get("max_length_hit"), f"{sample_id}.max_length_hit")
         _flag(row.get("exact_match"), f"{sample_id}.exact_match")
-        _require(not (eos and hit), f"EOS and max-length hit conflict: {sample_id}")
+        generated = _integer(row.get("generated_length"), f"{sample_id}.generated_length", minimum=2)
+        _require(
+            _integer(row.get("generation_limit"), f"{sample_id}.generation_limit") == cap
+            and generated <= cap and hit == int(not eos and generated == cap)
+            and bool(eos or hit),
+            f"Generation length, EOS, or budget hit disagrees with the fixed budget: {sample_id}",
+        )
+        if "predicted_tokens" in row:
+            prediction = row["predicted_tokens"]
+            layout = provenance["model_config"]["token_dictionary"]
+            _require(
+                isinstance(prediction, list) and len(prediction) == generated
+                and prediction[0] == layout["sos_token_id"]
+                and prediction.count(layout["eos_token_id"]) == eos
+                and int(prediction[-1] == layout["eos_token_id"]) == eos,
+                f"Saved prediction disagrees with generated length or EOS: {sample_id}",
+            )
         groups[_bin(length)].append(row)
 
-    manifest_path = _artifact(benchmark_path, fr.get("comparison_manifest_path"))
+    manifest_path = _artifact(
+        benchmark_path, fr.get("comparison_manifest_path"), fr.get("comparison_manifest_sha256")
+    )
     manifest = _read_json(manifest_path)
+    selection_seed = _integer(provenance.get("selection_seed"), "selection_seed")
     _require(
-        manifest.get("schema_version") == 1
-        and manifest.get("seed") == provenance["seed"]
+        manifest.get("schema_version") == COMPARISON_SCHEMA_VERSION
+        and _integer(manifest.get("seed"), "comparison manifest seed") == selection_seed
         and manifest.get("dataset_sha256") == provenance["dataset_sha256"]
         and manifest.get("length_definition") == LENGTH_DEFINITION,
         "Comparison manifest provenance differs from benchmark",
     )
     selected = manifest.get("samples")
     _require(isinstance(selected, list), "Missing comparison samples")
-    plot_dir = benchmark_path.parent / f"{benchmark_path.stem.removesuffix('_report')}_plots"
+    plots = fr.get("comparison_plots")
+    _require(isinstance(plots, list) and len(plots) == len(selected), "Missing comparison plot identities")
+    seen_paths: set[Path] = set()
     plot_refs: dict[str, list[dict[str, Any]]] = {key: [] for key in groups}
     seen: set[str] = set()
     for index, selected_row in enumerate(selected, start=1):
@@ -419,15 +482,18 @@ def evaluate(
         seen.add(sample_id)
         row = fr_rows[sample_id]
         _require(
-            selected_row.get("target_length") == row["target_length"]
-            and selected_row.get("length_bucket") == row["length_bucket"],
+            selected_row == comparison_sample(row),
             f"Comparison sample identity mismatch: {sample_id}",
         )
-        plot = plot_dir / f"reconstruction_{index:03d}.png"
-        _require(plot.is_file(), f"Missing saved comparison image: {plot}")
-        _validate_png(plot)
+        plot_entry = _object(plots[index - 1], f"comparison plot {index}")
+        _require(plot_entry.get("sample_id") == sample_id, f"Plot sample identity mismatch: {sample_id}")
+        plot = _artifact(benchmark_path, plot_entry.get("path"), plot_entry.get("sha256"), nested=True)
+        _require(plot not in seen_paths, f"Duplicate comparison plot: {plot}")
+        seen_paths.add(plot)
+        _validate_png(plot, sample_id)
         plot_refs[_bin(row["target_length"])].append(
-            {"sample_id": sample_id, "target_length": row["target_length"], "plot": str(plot)}
+            {"sample_id": sample_id, "target_length": row["target_length"], "plot": str(plot),
+             "plot_sha256": plot_entry["sha256"]}
         )
 
     bins: dict[str, dict[str, Any]] = {}
@@ -464,13 +530,16 @@ def evaluate(
             "qualitative_review": "pending" if rows else "unavailable",
         }
     result = {
-        "schema_version": 1,
+        "schema_version": 2,
         "evaluation": "held_out_length_bins",
         "benchmark_report": str(benchmark_path),
         "provenance": provenance,
         "teacher_forced_per_sample": str(tf_path),
+        "teacher_forced_per_sample_sha256": tf["per_sample_sha256"],
         "free_running_per_sample": str(fr_path),
+        "free_running_per_sample_sha256": fr["per_sample_sha256"],
         "comparison_manifest": str(manifest_path),
+        "comparison_manifest_sha256": fr["comparison_manifest_sha256"],
         "total_samples": len(fr_rows),
         "status": "insufficient" if any(not rows for rows in groups.values()) else "review_required",
         "bins": bins,
@@ -501,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Five-bin benchmark comparison manifest: {args.output}")
             return 0
         result = evaluate(args.benchmark_report, args.codebook_path, output_path=args.output)
-    except (ValueError, OSError, json.JSONDecodeError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         print(f"Length evaluation failed: {exc}", file=sys.stderr)
         return 2
     if result["status"] == "insufficient":

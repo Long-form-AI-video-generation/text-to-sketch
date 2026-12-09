@@ -911,7 +911,7 @@ def main() -> int:
             valid_mask_path=args.valid_mask,
             lengths_path=args.lengths,
         )
-        exit_code = 0 if report["status"] == "PASS" else 1
+        exit_code = 0 if report["numeric_status"] == "PASS" else 1
 
     elif args.command == "plot":
         from evals.visualize_failure_analysis import generate_all_plots
@@ -989,7 +989,7 @@ def main() -> int:
                 valid_mask_path=args.valid_mask,
                 lengths_path=args.lengths,
             )
-            if report["status"] != "PASS":
+            if report["numeric_status"] != "PASS":
                 exit_code = 1
 
         if args.plots:

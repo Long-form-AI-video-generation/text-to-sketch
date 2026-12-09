@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 
@@ -27,8 +27,9 @@ from models.sketchformer.pretrained import (
     fingerprint_tensorflow_checkpoint,
     inspect_tensorflow_checkpoint,
 )
-from prep_data.sketch_token.create_token_dict import load_original_token_dict_centers
+from scripts.sketchformer.parity_inputs import released_codebook
 from scripts.sketchformer.config import compose_training_config
+from scripts.sketchformer.tf_runtime import add_runtime_arguments, run_worker, runtime_command
 
 
 def parse_args() -> argparse.Namespace:
@@ -48,25 +49,17 @@ def parse_args() -> argparse.Namespace:
         help="Released TensorFlow tokenizer pickle, checked against --codebook-path.",
     )
     parser.add_argument("--source-format", choices=["tensorflow", "torch"], default="tensorflow")
+    add_runtime_arguments(parser)
     parser.add_argument("--dry-run", action="store_true")
     return parser.parse_args()
 
 
-def _load_tensorflow_checkpoint(prefix: Path) -> dict[str, object]:
-    try:
-        import tensorflow as tf
-    except ImportError as exc:
-        raise SystemExit(
-            "TensorFlow is required to read the released checkpoint. Install a "
-            "TensorFlow build in this environment or run conversion in the original "
-            "Sketchformer environment."
-        ) from exc
-
-    reader = tf.train.load_checkpoint(str(prefix))
-    return {
-        key: reader.get_tensor(key)
-        for key in reader.get_variable_to_shape_map()
-    }
+def _load_tensorflow_checkpoint(prefix: Path, runtime: list[str]) -> dict[str, np.ndarray]:
+    with TemporaryDirectory(prefix="sketchformer-checkpoint-") as directory:
+        output = Path(directory) / "tensors.npz"
+        run_worker(runtime, "checkpoint-tensors", checkpoint=prefix, output=output)
+        with np.load(output, allow_pickle=False) as tensors:
+            return {key: tensors[key] for key in tensors.files}
 
 
 def _conversion_identity(
@@ -75,13 +68,7 @@ def _conversion_identity(
     original_token_dict: Path,
     model_config: dict,
 ) -> dict[str, str]:
-    codebook = np.load(codebook_path, allow_pickle=False)
-    original_centers = load_original_token_dict_centers(original_token_dict)
-    if not np.array_equal(codebook, original_centers):
-        raise ValueError(
-            f"Codebook {codebook_path} differs from released dictionary "
-            f"{original_token_dict}; token IDs cannot be compared"
-        )
+    count, original_sha, codebook_sha = released_codebook(original_token_dict, codebook_path)
     token_config = model_config["input"]["token_dictionary"]
     keys = (
         "codebook_size",
@@ -93,7 +80,6 @@ def _conversion_identity(
         "vocab_size",
     )
     layout = {key: int(token_config[key]) for key in keys}
-    count = len(original_centers)
     expected = {
         "codebook_size": count,
         "motion_token_offset": 1,
@@ -108,12 +94,10 @@ def _conversion_identity(
             f"Native token layout {layout} differs from released {expected}"
         )
     return {
-        "codebook_sha256": hashlib.sha256(codebook_path.read_bytes()).hexdigest(),
+        "codebook_sha256": codebook_sha,
         "token_layout_json": json.dumps(layout, sort_keys=True, separators=(",", ":")),
         "source_tf_checkpoint_sha256": fingerprint_tensorflow_checkpoint(source),
-        "original_token_dict_sha256": hashlib.sha256(
-            original_token_dict.read_bytes()
-        ).hexdigest(),
+        "original_token_dict_sha256": original_sha,
     }
 
 
@@ -145,21 +129,27 @@ def main() -> int:
             PROJECT_ROOT / args.original_token_dict,
             config["model"],
         )
-        tf_state = _load_tensorflow_checkpoint(checkpoint.prefix)
         model = build_model(config["model"])
+        tf_state = _load_tensorflow_checkpoint(checkpoint.prefix, runtime_command(args))
         converted, report = convert_tok_dict_tensorflow_state(
             tf_state,
             model.state_dict(),
             target_seq_len=int(config["model"]["input"]["max_seq_len"]),
         )
+        if report.missing_target_keys:
+            raise ValueError(f"TensorFlow checkpoint is missing required weights: {', '.join(report.missing_target_keys)}")
+        import torch
+
+        nonfinite = [key for key, value in converted.items()
+                     if value.is_floating_point() and not torch.isfinite(value).all()]
+        if nonfinite:
+            raise ValueError(f"TensorFlow checkpoint contains non-finite weights: {', '.join(nonfinite)}")
         output.parent.mkdir(parents=True, exist_ok=True)
         if output.suffix == ".safetensors":
             from safetensors.torch import save_file
 
             save_file(converted, str(output), metadata=identity)
         else:
-            import torch
-
             torch.save(
                 {
                     "state_dict": converted,
