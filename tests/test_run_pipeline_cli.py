@@ -21,6 +21,8 @@ class RunPipelineCliTest(unittest.TestCase):
             sketches_dir.mkdir()
             for index in range(2):
                 (sketches_dir / f"sketch_{index}.png").write_bytes(b"")
+            (sketches_dir / "not_a_png.jpg").write_bytes(b"")
+            (sketches_dir / "not_a_file.png").mkdir()
 
             with (
                 patch.object(run_pipeline_cli, "_prompt_int") as prompt_int,
@@ -70,6 +72,7 @@ class RunPipelineCliTest(unittest.TestCase):
                 fail_on_overlength=False,
                 extractor_name=None,
                 num_workers=8,
+                build_id=None,
             )
 
     def test_cli_rejects_non_positive_worker_count(self) -> None:
@@ -91,6 +94,27 @@ class RunPipelineCliTest(unittest.TestCase):
                         "0",
                     ]
                 )
+
+    def test_cli_passes_build_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sketches_dir = Path(tmpdir) / "sketches"
+            sketches_dir.mkdir()
+            (sketches_dir / "sketch.png").write_bytes(b"")
+
+            with patch.object(run_pipeline_cli, "run_pipeline") as mock_run:
+                run_pipeline_cli.main(
+                    [
+                        "--sketches-dir",
+                        str(sketches_dir),
+                        "--n-sketches",
+                        "1",
+                        "--ordering",
+                        "continuity",
+                        "--build-id",
+                        "test_build_123",
+                    ]
+                )
+                self.assertEqual(mock_run.call_args.kwargs.get("build_id"), "test_build_123")
 
 
 if __name__ == "__main__":

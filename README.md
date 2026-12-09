@@ -136,17 +136,9 @@ tts-extract-sketches \
   --max-images 5000
 ```
 
-Filter noisy sketches:
-
-```bash
-tts-filter-sketches --max-points 10000
-```
-
-Vectorize, order, time, and export stroke-5 sketches:
-
-```bash
-tts-run-pipeline
-```
+Each preprocessing run needs new output paths for filtered sketches, its
+filter report, stroke files, token files, and its manifest. Follow the
+centerline workflow below to build them together.
 
 For checkpoint-compatible tok-dict fine-tuning, export the released
 Sketchformer dictionary into the native codebook location:
@@ -165,16 +157,6 @@ tts-create-sketch-token-dict \
   --source-dir data/processed/stroke5 \
   --output-dir data/processed/sketch_token \
   --K 1000
-```
-
-Convert stroke-5 files into Sketchformer-style tok-dict chunks:
-
-```bash
-tts-prepare-sketchformer-tokens \
-  --source-dir data/processed/stroke5 \
-  --token-dict-dir data/processed/sketch_token \
-  --target-dir data/processed/sketchformer-ready-data/tok-dict \
-  --n-chunks 10
 ```
 
 ## 4096-token Centerline Workflow
@@ -217,19 +199,27 @@ tts-evaluate-centerline-preprocessing \
 ```
 
 Use the report's `selected_extractor` and `selected_profile` for the full run.
-The commands below show `lineart-anime` and `hysteresis`; replace those two
-values if the benchmark selects another combination. The final manifest must
-contain at least 10,000 accepted sketches; 25,000 is the target dataset size.
+Filter **only that extractor's directory**. Filtering the shared parent can
+put different renderings of the same source drawing into train and validation.
+The commands below use `lineart-anime` and `hysteresis`. The final manifest
+must contain at least 10,000 accepted sketches; 25,000 is the target.
 
 ```bash
+# Choose a new ID and build root for every preprocessing run.
+BUILD_ID="centerline_4096_v1"
+BUILD_ROOT="data/processed/builds/${BUILD_ID}"
+DATASET_ROOT="${BUILD_ROOT}/tok-dict-4096"
+
 tts-filter-sketches \
   --input-dir data/processed/sketches/lineart_anime \
-  --output-dir data/processed/sketches-filtered \
+  --output-dir "${BUILD_ROOT}/sketches-filtered" \
+  --report-path "${BUILD_ROOT}/filter_report.csv" \
   --max-points 20000
 
 tts-run-pipeline \
-  --sketches-dir data/processed/sketches-filtered \
-  --stroke5-dir data/processed/stroke5-4096 \
+  --build-id "${BUILD_ID}" \
+  --sketches-dir "${BUILD_ROOT}/sketches-filtered" \
+  --stroke5-dir "${BUILD_ROOT}/stroke5" \
   --token-dict-dir data/processed/sketch_token \
   --extractor-name lineart-anime \
   --n-sketches 10000 \
@@ -239,14 +229,16 @@ tts-run-pipeline \
   --rdp-epsilon 0.5 \
   --max-geometry-error 2.0 \
   --max-token-length 4096 \
-  --manifest data/processed/preprocessing_manifest.jsonl \
+  --manifest "${BUILD_ROOT}/preprocessing_manifest.jsonl" \
   --num-workers 8 \
   --fail-on-overlength
 
 tts-prepare-sketchformer-tokens \
-  --tokens-dir data/processed/tokens \
+  --build-id "${BUILD_ID}" \
+  --manifest "${BUILD_ROOT}/preprocessing_manifest.jsonl" \
+  --tokens-dir "${BUILD_ROOT}/tokens" \
   --token-dict-dir data/processed/sketch_token \
-  --target-dir data/processed/sketchformer-ready-data/tok-dict-4096 \
+  --target-dir "${DATASET_ROOT}" \
   --max-length 4096 \
   --overlength-policy error \
   --n-chunks 10
@@ -260,6 +252,13 @@ interrupted archive write cannot replace an existing valid `.npz`. Use fresh
 stroke, token, and manifest output directories for each run because the pipeline
 does not remove artifacts left by an older run.
 
+Datasets and manifests created before build provenance was recorded cannot be
+verified retroactively. Leave them in place; rebuild from the selected
+extractor into a new build root. Keep using that exact dataset root for
+training and evaluation. Before training, check that the ordered split IDs
+in `meta.npz` match the loader's IDs, that the splits are disjoint, and that
+their union is exactly the set of accepted IDs in the build manifest.
+
 Prevent OpenCV and numerical libraries from creating nested thread pools before
 starting a multi-worker run:
 
@@ -271,28 +270,9 @@ export NUMEXPR_NUM_THREADS=1
 export NUMBA_NUM_THREADS=1
 ```
 
-For the 44,000-sketch server run with RDP fixed at exactly 2 pixels, keep
-`--rdp-epsilon` and `--max-geometry-error` equal and use a fresh run directory:
-
-```bash
-tts-run-pipeline \
-  --sketches-dir data/processed/sketches-filtered \
-  --stroke5-dir data/processed/rdp2/stroke5 \
-  --token-dict-dir data/processed/sketch_token \
-  --extractor-name lineart-anime \
-  --n-sketches 44000 \
-  --vectorizer centerline \
-  --threshold-profile hysteresis \
-  --ordering continuity \
-  --rdp-epsilon 2.0 \
-  --max-geometry-error 2.0 \
-  --max-token-length 4096 \
-  --manifest data/processed/rdp2/preprocessing_manifest.jsonl \
-  --num-workers 8 \
-  --seed 42
-```
-
-This writes token archives under `data/processed/rdp2/tokens`.
+For the 44,000-sketch server run with RDP fixed at exactly 2 pixels, use a
+fresh build ID and set `--n-sketches 44000`, `--rdp-epsilon 2.0`, and
+`--max-geometry-error 2.0` in the pipeline command above.
 
 Convert a separate long-sequence checkpoint. TensorFlow is needed only for this command:
 
@@ -313,6 +293,7 @@ Run the server gates and curriculum training:
 ```bash
 tts-train-sketchformer \
   --experiment anime_tok_dict_long \
+  --data-root "${DATASET_ROOT}" \
   --device cuda \
   --precision 16-mixed \
   --dry-run
@@ -330,6 +311,7 @@ tts-check-sketchformer-memory \
 
 tts-train-sketchformer \
   --experiment anime_tok_dict_long \
+  --data-root "${DATASET_ROOT}" \
   --device cuda \
   --precision 16-mixed
 ```
@@ -339,13 +321,14 @@ Evaluate the best checkpoint without teacher forcing:
 ```bash
 tts-evaluate-sketchformer \
   --experiment anime_tok_dict_long \
+  --data-root "${DATASET_ROOT}" \
   --checkpoint weights/finetuned/sketchformer-tok-dict-anime-4096/best.pt \
   --split valid \
   --device cuda \
   --precision 16-mixed \
   --decode-mode free-running \
   --enforce-long-sequence-gates \
-  --preprocessing-manifest data/processed/preprocessing_manifest.jsonl \
+  --preprocessing-manifest "${BUILD_ROOT}/preprocessing_manifest.jsonl" \
   --metrics-output data/processed/evaluations/long_sequence_free_running.json \
   --plots-output-dir data/processed/evaluations/long_sequence_free_running_plots
 ```
@@ -361,7 +344,7 @@ The final report must contain
 Complete `manual_review_checklist.json` for the same 100 preprocessing
 samples and require at least 95 manual passes.
 
-Continuous stroke3 chunks are still supported for legacy experiments:
+For native continuous training, keep Stroke3 data in a separate dataset root:
 
 ```bash
 tts-prepare-sketchformer \
@@ -370,17 +353,9 @@ tts-prepare-sketchformer \
   --n-chunks 10
 ```
 
-Expected tok-dict output:
-
-```text
-data/processed/sketchformer-ready-data/tok-dict/
-├── train_000.npz
-├── train_001.npz
-├── ...
-├── valid.npz
-├── test.npz
-└── meta.npz
-```
+Tok-dict datasets expose the active build through `meta.npz`. To read an
+older build, keep the same dataset root and set `dataset.metadata_file` to
+`versions/<build_id>/meta.npz`. Do not glob for chunks across versions.
 
 ## Native PyTorch Training
 
@@ -459,12 +434,13 @@ Build the RTX 3090-oriented GPU image:
 tts-sketchformer-codebase-finetune --sudo build-gpu-image
 ```
 
-Prepare legacy-compatible data:
+Prepare legacy-compatible data in its own root. The original TensorFlow
+loader cannot read the native versioned layout:
 
 ```bash
 tts-sketchformer-codebase-finetune --sudo prepare-data \
   --source-dir data/processed/stroke5 \
-  --target-dir data/processed/sketchformer-ready-data/stroke3 \
+  --target-dir data/processed/sketchformer-ready-data/stroke3-legacy \
   --n-chunks 10 \
   --n-classes 345
 ```
@@ -473,7 +449,7 @@ Fine-tune with the original checkout:
 
 ```bash
 tts-sketchformer-codebase-finetune --sudo finetune-continuous \
-  --dataset data/processed/sketchformer-ready-data/stroke3 \
+  --dataset data/processed/sketchformer-ready-data/stroke3-legacy \
   --output-dir weights/finetuned \
   --run-id anime-continuous-finetune \
   --resume weights/pretrained/sketch-transformer-tf2-cvpr_tform_cont/weights/ckpt-12
