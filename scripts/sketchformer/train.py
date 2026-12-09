@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import math
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +37,8 @@ from builders.config_utils import get_nested
 from core import CheckpointCallback, average_logs, move_to_device, set_seed
 from core.metrics import reconstruction_metrics
 from dataloaders import StrokeSequenceDataModule
+from dataloaders.datamodule import SequenceLengthSubset
 from scripts.sketchformer.config import (
-    batch_limit,
     compose_training_config,
     format_logs,
     limited,
@@ -44,7 +46,10 @@ from scripts.sketchformer.config import (
     resolve_device,
 )
 from scripts.sketchformer.curriculum import (
+    UpdateGroup,
+    clamp_warmup,
     parse_curriculum,
+    plan_stage,
     resume_epoch_for_stage,
     set_trainable_scope,
 )
@@ -100,14 +105,6 @@ def _checkpoint_dir(config: dict[str, Any]) -> Path:
     output_root = get_nested(config, "paths.output_root", "weights/finetuned")
     run_name = get_nested(config, "experiment.name", "sketchformer-run")
     return PROJECT_ROOT / output_root / run_name
-
-
-def _total_optimizer_steps(config: dict[str, Any], train_loader: Any) -> int:
-    max_epochs = int(get_nested(config, "trainer.training.max_epochs", 1))
-    limit_train = get_nested(config, "trainer.training.limit_train_batches", 1.0)
-    accumulate = int(get_nested(config, "trainer.training.accumulate_grad_batches", 1))
-    batches = batch_limit(train_loader, limit_train)
-    return max(1, math.ceil(batches / max(1, accumulate)) * max_epochs)
 
 
 def _divide_gradients(model: torch.nn.Module, divisor: float) -> None:
@@ -265,6 +262,8 @@ def _validate(
     config: dict[str, Any],
     device: torch.device,
     precision: PrecisionRuntime,
+    *,
+    log_prefix: str = "val",
 ) -> dict[str, torch.Tensor]:
     model.eval()
     logs = []
@@ -276,10 +275,14 @@ def _validate(
                 output = model(batch)
                 loss_output = loss_fn(output, batch)
                 metric_output = reconstruction_metrics(output, batch)
-            step_logs = loss_output.as_log_dict(prefix="val")
-            step_logs.update(metric_output.as_log_dict(prefix="val"))
+            step_logs = loss_output.as_log_dict(prefix=log_prefix)
+            step_logs.update(metric_output.as_log_dict(prefix=log_prefix))
             logs.append(step_logs)
-    weight_key = "val/valid_tokens" if logs and "val/valid_tokens" in logs[0] else None
+    weight_key = (
+        f"{log_prefix}/valid_tokens"
+        if logs and f"{log_prefix}/valid_tokens" in logs[0]
+        else None
+    )
     return average_logs(logs, weight_key=weight_key)
 
 
@@ -366,8 +369,20 @@ def main() -> int:
     early_stopping_patience = int(
         get_nested(config, "trainer.curriculum.early_stopping_patience", 0) or 0
     )
+    configured_warmup = int(
+        get_nested(config, "optimizer.scheduler.warmup_steps", 0)
+    )
     global_step = resume_result.step if resume_result is not None else 0
     global_epoch = resume_result.epoch if resume_result is not None else 0
+
+    # ------------------------------------------------------------------
+    # Fixed held-out validation set: always the full validation split
+    # so scores are comparable across curriculum stages.
+    # ------------------------------------------------------------------
+    held_out_loader = datamodule.val_dataloader(max_sequence_length=None)
+
+    stage_log_path = checkpoint_dir / "stage_log.jsonl"
+    append_stage_log = bool(resume_path)
 
     for stage_index, stage in enumerate(curriculum_stages):
         start_stage_epoch = resume_epoch_for_stage(
@@ -378,25 +393,71 @@ def main() -> int:
         if start_stage_epoch >= stage.epochs:
             print(f"[curriculum] skip completed stage={stage.name}")
             continue
+
+        # ------------------------------------------------------------------
+        # Guard against empty stages: check explicitly instead of using a
+        # blanket except-ValueError (which would hide config/data errors).
+        # ------------------------------------------------------------------
+        assert datamodule.train_dataset is not None
+        train_subset = SequenceLengthSubset(
+            datamodule.train_dataset,
+            datamodule.train_dataset.lengths,
+            stage.max_length,
+            allow_empty=True,
+        )
+        if len(train_subset) == 0:
+            print(
+                f"[curriculum] WARNING stage={stage.name} has no training "
+                f"examples at max_length={stage.max_length} — skipping"
+            )
+            # Advance global_epoch so resume_epoch_for_stage() stays correct.
+            global_epoch += stage.epochs
+            continue
         train_loader = datamodule.train_dataloader(stage.max_length)
-        valid_loader = datamodule.val_dataloader(stage.max_length)
+        plan = plan_stage(
+            train_loader,
+            epochs=stage.epochs,
+            accumulate=accumulate,
+            target_tokens=target_tokens,
+            limit_train=limit_train,
+        )
+        if not plan.optimizer_updates:
+            print(f"[curriculum] WARNING stage={stage.name} has no training batches — skipping")
+            global_epoch += stage.epochs
+            continue
+
+        try:
+            valid_loader = datamodule.val_dataloader(stage.max_length)
+        except ValueError:
+            # Fall back to full validation set if the stage filter is empty.
+            valid_loader = held_out_loader
+
         trainable_parameters = set_trainable_scope(raw_model, stage.trainable)
         optimizer_config = copy.deepcopy(config["optimizer"])
         if not math.isnan(stage.learning_rate):
             optimizer_config.setdefault("optimizer", {})["lr"] = stage.learning_rate
         optimizer = build_optimizer(raw_model, optimizer_config)
-        if target_tokens > 0:
-            dataset_tokens = sum(int(length) for length in train_loader.dataset.lengths)
-            total_steps = max(1, math.ceil(dataset_tokens / target_tokens) * stage.epochs)
-        else:
-            stage_config = copy.deepcopy(config)
-            stage_config["trainer"]["training"]["max_epochs"] = stage.epochs
-            total_steps = _total_optimizer_steps(stage_config, train_loader)
+
+        total_steps = plan.optimizer_updates
+
+        # ------------------------------------------------------------------
+        # Fix: clamp warmup so it never exceeds the stage's update budget.
+        # ------------------------------------------------------------------
+        effective_warmup = clamp_warmup(configured_warmup, total_steps)
+        if effective_warmup != configured_warmup:
+            print(
+                f"[curriculum] warmup clamped {configured_warmup} → "
+                f"{effective_warmup} for stage={stage.name} "
+                f"(total_steps={total_steps})"
+            )
+        stage_scheduler_config = copy.deepcopy(optimizer_config)
+        stage_scheduler_config.setdefault("scheduler", {})["warmup_steps"] = effective_warmup
         scheduler = build_scheduler(
             optimizer,
-            optimizer_config,
+            stage_scheduler_config,
             total_steps=total_steps,
         )
+
         if resume_path and start_stage_epoch > 0:
             from core import load_checkpoint
 
@@ -418,7 +479,8 @@ def main() -> int:
         print(
             f"[curriculum] stage={stage.name} max_length={stage.max_length} "
             f"epochs={stage.epochs} trainable={stage.trainable} "
-            f"parameters={trainable_parameters} lr={optimizer.param_groups[0]['lr']:.8g}"
+            f"parameters={trainable_parameters} lr={optimizer.param_groups[0]['lr']:.8g} "
+            f"total_steps={total_steps} warmup={effective_warmup}"
         )
 
         for stage_epoch in range(start_stage_epoch, stage.epochs):
@@ -426,53 +488,74 @@ def main() -> int:
             model.train()
             optimizer.zero_grad(set_to_none=True)
             train_logs = []
-            num_batches = batch_limit(train_loader, limit_train)
-            accumulated_tokens = 0
+            train_loader.batch_sampler.epoch = stage_epoch
+            group = UpdateGroup(target_tokens if target_tokens > 0 else accumulate)
+            accumulated_loss_tokens = 0
+            step_before_epoch = global_step
 
-            for batch_index, batch in enumerate(limited(train_loader, limit_train)):
+            for batch_number, batch in enumerate(
+                islice(train_loader, plan.batches_per_epoch), start=1
+            ):
+                # The update budget counts input positions, not shifted decoder targets.
+                units = int(batch["lengths"].sum().item()) if target_tokens > 0 else 1
                 batch = move_to_device(batch, device)
                 with _autocast_context(device, precision):
                     output = model(batch)
                     loss_output = loss_fn(output, batch)
-                    batch_tokens = int(
-                        loss_output.valid_tokens.item()
-                        if loss_output.valid_tokens is not None
-                        else batch["valid_mask"].sum().item()
-                    )
-                    scaled_loss = (
-                        loss_output.total * batch_tokens
-                        if target_tokens > 0
-                        else loss_output.total / accumulate
-                    )
+                    if target_tokens > 0:
+                        valid = loss_output.valid_tokens
+                        batch_loss_tokens = int(
+                            (valid if valid is not None else batch["valid_mask"].sum()).item()
+                        )
+                        accumulated_loss_tokens += batch_loss_tokens
+                        scaled_loss = loss_output.total * batch_loss_tokens
+                    else:
+                        scaled_loss = loss_output.total / accumulate
 
                 precision.scaler.scale(scaled_loss).backward()
-                accumulated_tokens += batch_tokens
                 train_logs.append(loss_output.as_log_dict(prefix="train"))
 
-                should_step = (
-                    (target_tokens > 0 and accumulated_tokens >= target_tokens)
-                    or (target_tokens <= 0 and (batch_index + 1) % accumulate == 0)
-                    or (batch_index + 1) == num_batches
-                )
-                if should_step:
+                group_units = group.add(units, is_last=batch_number == plan.batches_per_epoch)
+                if group_units:
                     precision.scaler.unscale_(optimizer)
                     if target_tokens > 0:
-                        _divide_gradients(raw_model, float(accumulated_tokens))
+                        _divide_gradients(raw_model, float(accumulated_loss_tokens))
+                    elif group_units != accumulate:
+                        _divide_gradients(raw_model, group_units / accumulate)
                     if grad_clip is not None:
                         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(grad_clip))
+
+                    # -------------------------------------------------------
+                    # Detect whether the scaler actually ran optimizer.step().
+                    # GradScaler skips the step on inf/NaN grads and reduces
+                    # its scale factor; we must NOT advance the scheduler or
+                    # global_step in that case.
+                    # -------------------------------------------------------
+                    scale_before = precision.scaler.get_scale()
                     precision.scaler.step(optimizer)
                     precision.scaler.update()
-                    if scheduler.scheduler is not None:
-                        scheduler.scheduler.step()
-                    optimizer.zero_grad(set_to_none=True)
-                    accumulated_tokens = 0
-                    global_step += 1
+                    step_ran = precision.scaler.get_scale() >= scale_before
 
-                if (batch_index + 1) % log_every == 0:
+                    if step_ran:
+                        if scheduler.scheduler is not None:
+                            scheduler.scheduler.step()
+                        global_step += 1
+
+                    optimizer.zero_grad(set_to_none=True)
+                    accumulated_loss_tokens = 0
+
+                if batch_number % log_every == 0:
+                    current_lr = optimizer.param_groups[0]["lr"]
                     print(
                         f"stage={stage.name} epoch={stage_epoch + 1} "
-                        f"batch={batch_index + 1} {format_logs(train_logs[-1])}"
+                        f"batch={batch_number} lr={current_lr:.8g} "
+                        f"step={global_step} "
+                        f"{format_logs(train_logs[-1])}"
                     )
+
+            if global_step == step_before_epoch:
+                print(f"[curriculum] WARNING stage={stage.name} epoch={stage_epoch + 1} made no optimizer updates")
+                continue
 
             train_weight_key = (
                 "train/valid_tokens"
@@ -480,7 +563,19 @@ def main() -> int:
                 else None
             )
             train_epoch_logs = average_logs(train_logs, weight_key=train_weight_key)
-            val_logs = _validate(model, valid_loader, loss_fn, config, device, precision)
+
+            # Stage-filtered validation.
+            val_logs = _validate(
+                model, valid_loader, loss_fn, config, device, precision,
+                log_prefix="val",
+            )
+
+            # Fixed held-out validation (same set across all stages).
+            held_out_logs = _validate(
+                model, held_out_loader, loss_fn, config, device, precision,
+                log_prefix="held_out",
+            )
+
             saved = checkpoint_callback.on_validation_end(
                 raw_model,
                 optimizer=optimizer,
@@ -491,6 +586,10 @@ def main() -> int:
             )
             non_improving = 0 if "best" in saved else non_improving + 1
 
+            # ------------------------------------------------------------------
+            # Log: record stage, LR, and update count for post-hoc analysis.
+            # ------------------------------------------------------------------
+            current_lr = optimizer.param_groups[0]["lr"]
             print(
                 f"stage={stage.name} epoch={stage_epoch + 1} "
                 f"train {format_logs(train_epoch_logs)}"
@@ -499,6 +598,32 @@ def main() -> int:
                 f"stage={stage.name} epoch={stage_epoch + 1} "
                 f"valid {format_logs(val_logs)}"
             )
+            print(
+                f"stage={stage.name} epoch={stage_epoch + 1} "
+                f"held_out {format_logs(held_out_logs)}"
+            )
+            print(
+                f"stage={stage.name} epoch={stage_epoch + 1} "
+                f"lr={current_lr:.8g} global_step={global_step}"
+            )
+
+            stage_entry = {
+                "stage": stage.name,
+                "stage_epoch": stage_epoch + 1,
+                "global_epoch": global_epoch,
+                "global_step": global_step,
+                "lr": current_lr,
+                "max_length": stage.max_length,
+                "trainable": stage.trainable,
+            }
+            for key, value in val_logs.items():
+                stage_entry[key] = float(value.detach().cpu())
+            for key, value in held_out_logs.items():
+                stage_entry[key] = float(value.detach().cpu())
+            with stage_log_path.open("a" if append_stage_log else "w", encoding="utf-8") as log_file:
+                log_file.write(json.dumps(stage_entry) + "\n")
+            append_stage_log = True
+
             is_final_stage = stage_index == len(curriculum_stages) - 1
             if (
                 is_final_stage
@@ -511,6 +636,9 @@ def main() -> int:
                 )
                 break
 
+    if resume_result is None and global_step == 0:
+        print("[error] No optimizer updates were performed; no checkpoint was written.", file=sys.stderr)
+        return 1
     return 0
 
 
