@@ -34,8 +34,10 @@ as errors against the complete target. Leave it unset for the full baseline.
 ## 1. Annotate the development split
 
 ```bash
+DATASET_ROOT="data/processed/builds/centerline_4096_v1/tok-dict-4096"
+
 python evals/benchmark_manifest.py \
-  --dataset-root data/processed/sketchformer-ready-data/tok-dict-4096 \
+  --dataset-root "${DATASET_ROOT}" \
   --splits valid \
   --output evals/benchmark_manifest.jsonl
 ```
@@ -51,14 +53,17 @@ count non-padding model input tokens **including SOS and EOS**. The legacy
 
 Replace the artifact locations with those on your server. `--codebook-path` changes
 the file location; it does not change the checkpoint's token layout or vocabulary.
+Use the [verified conversion workflow](../models/sketchformer/PRETRAINED.md#verify-pretrained-parity)
+before interpreting this pretrained baseline.
 
 ```bash
 python evals/benchmark_eval.py \
   --experiment anime_tok_dict_long \
-  --checkpoint weights/pretrained/sketchformer_tok_dict_4096_init.safetensors \
-  --data-root data/processed/sketchformer-ready-data/tok-dict-4096 \
+  --checkpoint weights/pretrained/sketchformer_tok_dict_4096_identity.safetensors \
+  --data-root "${DATASET_ROOT}" \
   --codebook-path data/processed/sketch_token/codebook.npy \
   --split valid --device cuda --precision 16-mixed \
+  --max-generation-length 4096 \
   --seed 42 --num-plots 50 --save-predictions --save-latents \
   --output-dir evals/results --run-name baseline_valid
 ```
@@ -96,9 +101,10 @@ exactly the saved IDs:
 python evals/benchmark_eval.py \
   --experiment anime_tok_dict_long \
   --checkpoint weights/finetuned/sketchformer-tok-dict-anime-4096/best.pt \
-  --data-root data/processed/sketchformer-ready-data/tok-dict-4096 \
+  --data-root "${DATASET_ROOT}" \
   --codebook-path data/processed/sketch_token/codebook.npy \
   --split valid --device cuda --precision 16-mixed --seed 42 \
+  --max-generation-length 4096 \
   --save-predictions --save-latents --num-plots 50 \
   --comparison-manifest evals/results/baseline_valid_comparison_manifest.json \
   --output-dir evals/results --run-name candidate_valid
@@ -111,7 +117,7 @@ ordering and length bucketing cannot change the selected IDs or plot order.
 
 ```bash
 python evals/failure_analysis.py all \
-  --dataset-root data/processed/sketchformer-ready-data/tok-dict-4096 \
+  --dataset-root "${DATASET_ROOT}" \
   --codebook-path data/processed/sketch_token/codebook.npy --split valid \
   --tf-report evals/results/baseline_valid_report.json \
   --fr-per-sample evals/results/baseline_valid_per_sample.jsonl \

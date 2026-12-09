@@ -193,6 +193,7 @@ def save_reconstruction_pair(
     output_path: str | Path,
     *,
     title: str | None = None,
+    metadata: dict[str, str] | None = None,
 ) -> Path:
     """Save source, decoded target, and prediction on one shared canvas."""
 
@@ -224,7 +225,7 @@ def save_reconstruction_pair(
     _plot_raster(axes_array[panel], target, target_title)
     _plot_raster(axes_array[panel + 1], prediction, "model prediction")
     fig.tight_layout()
-    fig.savefig(path, bbox_inches="tight", facecolor="white")
+    fig.savefig(path, bbox_inches="tight", facecolor="white", metadata=metadata)
     plt.close(fig)
     return path
 
@@ -247,5 +248,6 @@ def save_reconstruction_examples(
             f"length={example.length} label={example.label}"
         )
         output_path = directory / f"{prefix}_{index:03d}.png"
-        saved.append(save_reconstruction_pair(example, output_path, title=title))
+        metadata = {"Sample ID": example.sample_id} if example.sample_id is not None else None
+        saved.append(save_reconstruction_pair(example, output_path, title=title, metadata=metadata))
     return saved

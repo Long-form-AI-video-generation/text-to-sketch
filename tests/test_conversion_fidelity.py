@@ -13,7 +13,7 @@ from evals.conversion_fidelity import compute_parity_metrics, evaluate_logits_fi
 class TestConversionFidelity(unittest.TestCase):
     def test_identical_logits_pass(self):
         # 4 samples, 10 positions, vocab size 100
-        logits = np.random.randn(4, 10, 100).astype(np.float32)
+        logits = np.random.default_rng(42).standard_normal((4, 10, 100), dtype=np.float32)
         res = compute_parity_metrics(logits, logits)
 
         self.assertEqual(res["status"], "PASS")
@@ -27,9 +27,9 @@ class TestConversionFidelity(unittest.TestCase):
 
     def test_slightly_perturbed_logits_within_tolerance(self):
         # Small floating-point noise typical of cross-framework differences
-        np.random.seed(42)
-        reference = np.random.randn(2, 5, 50).astype(np.float32)
-        noise = np.random.randn(2, 5, 50).astype(np.float32) * 1e-4
+        rng = np.random.default_rng(42)
+        reference = rng.standard_normal((2, 5, 50), dtype=np.float32)
+        noise = rng.standard_normal((2, 5, 50), dtype=np.float32) * 1e-4
         candidate = reference + noise
 
         res = compute_parity_metrics(
@@ -40,9 +40,9 @@ class TestConversionFidelity(unittest.TestCase):
         self.assertGreaterEqual(res["metrics"]["argmax_agreement"], 0.99)
 
     def test_dissimilar_logits_fail(self):
-        np.random.seed(42)
-        ref = np.random.randn(4, 10, 50).astype(np.float32)
-        cand = np.random.randn(4, 10, 50).astype(np.float32)
+        rng = np.random.default_rng(42)
+        ref = rng.standard_normal((4, 10, 50), dtype=np.float32)
+        cand = rng.standard_normal((4, 10, 50), dtype=np.float32)
 
         res = compute_parity_metrics(cand, ref, min_cosine=0.999, min_agreement=0.99)
         self.assertEqual(res["status"], "FAIL")
@@ -55,6 +55,23 @@ class TestConversionFidelity(unittest.TestCase):
         with self.assertRaises(ValueError):
             compute_parity_metrics(a, b)
 
+    def test_invalid_thresholds_rejected(self):
+        logits = np.asarray([[0, 2]], dtype=np.float32)
+        for keyword, value in (("min_cosine", np.nan), ("min_agreement", -np.inf),
+                               ("max_abs_diff", np.inf), ("max_abs_diff", -0.01)):
+            with self.subTest(keyword=keyword, value=value):
+                with self.assertRaisesRegex(ValueError, keyword):
+                    compute_parity_metrics(logits, logits, **{keyword: value})
+
+    def test_large_finite_logits_keep_difference_metrics_finite(self):
+        near_limit = np.finfo(np.float32).max
+        ref = np.asarray([[near_limit, 0]], dtype=np.float32)
+        cand = np.asarray([[-near_limit, 0]], dtype=np.float32)
+        report = compute_parity_metrics(cand, ref, max_abs_diff=0.01)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["metrics"]["max_absolute_difference"], 2 * float(near_limit))
+        self.assertTrue(np.isfinite(report["metrics"]["rms_difference"]))
+
     def test_evaluate_logits_files_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp_path = Path(tmpdir)
@@ -62,7 +79,7 @@ class TestConversionFidelity(unittest.TestCase):
             cand_path = tmp_path / "cand.npz"
             out_dir = tmp_path / "output"
 
-            data = np.random.randn(2, 4, 30).astype(np.float32)
+            data = np.random.default_rng(42).standard_normal((2, 4, 30), dtype=np.float32)
             np.savez(
                 ref_path, logits=data, valid_mask=np.ones(data.shape[:-1], dtype=bool)
             )
@@ -71,12 +88,17 @@ class TestConversionFidelity(unittest.TestCase):
             )
 
             report = evaluate_logits_files(cand_path, ref_path, output_dir=out_dir)
-            self.assertEqual(report["status"], "PASS")
+            self.assertEqual(report["status"], "UNVERIFIED")
+            self.assertEqual(report["numeric_status"], "PASS")
+            self.assertEqual(
+                report["verification"], "unverified_numeric_comparison_not_tf_parity"
+            )
 
             report_file = out_dir / "conversion_fidelity_report.json"
             self.assertTrue(report_file.exists())
             saved = json.loads(report_file.read_text(encoding="utf-8"))
-            self.assertEqual(saved["status"], "PASS")
+            self.assertEqual(saved["status"], "UNVERIFIED")
+            self.assertEqual(saved["numeric_status"], "PASS")
 
 
 if __name__ == "__main__":

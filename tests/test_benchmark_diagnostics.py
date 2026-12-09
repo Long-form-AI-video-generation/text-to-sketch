@@ -48,7 +48,8 @@ class ParityRegressionTest(unittest.TestCase):
             result = evaluate_logits_files(
                 root / "candidate.npz", root / "reference.npz"
             )
-            self.assertEqual(result["status"], "FAIL")
+            self.assertEqual(result["status"], "UNVERIFIED")
+            self.assertEqual(result["numeric_status"], "FAIL")
             self.assertIn("valid_mask_sha256", result)
             np.savez(root / "unmasked.npz", logits=ref)
             with self.assertRaisesRegex(ValueError, "require valid_mask"):
@@ -76,12 +77,11 @@ class ParityRegressionTest(unittest.TestCase):
             compute_parity_metrics(bad, logits, lengths=np.array([3]))["status"], "PASS"
         )
 
-    def test_conversion_failure_exits_nonzero_through_both_analysis_commands(self):
+    def test_conversion_commands_exit_on_numeric_result_without_verifying_provenance(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
             ref = np.array([[1.0, 0.0], [1.0, 0.0]], dtype=np.float32)
             np.save(root / "ref.npy", ref)
-            np.save(root / "candidate.npy", -ref)
             env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
             for command in ("conversion", "all"):
                 args = [
@@ -103,16 +103,18 @@ class ParityRegressionTest(unittest.TestCase):
                         "--codebook-path",
                         str(root / "missing.npy"),
                     ]
-                result = subprocess.run(
-                    args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30
-                )
-                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-                self.assertEqual(
-                    json.loads(
-                        (root / command / "conversion_fidelity_report.json").read_text()
-                    )["status"],
-                    "FAIL",
-                )
+                for candidate, expected_status, expected_exit in ((ref, "PASS", 0), (-ref, "FAIL", 1)):
+                    with self.subTest(command=command, numeric_status=expected_status):
+                        np.save(root / "candidate.npy", candidate)
+                        output = root / f"{command}-{expected_status}"
+                        args[args.index("--output-dir") + 1] = str(output)
+                        result = subprocess.run(
+                            args, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30
+                        )
+                        self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+                        report = json.loads((output / "conversion_fidelity_report.json").read_text())
+                        self.assertEqual(report["status"], "UNVERIFIED")
+                        self.assertEqual(report["numeric_status"], expected_status)
 
 
 class DiagnosticRegressionTest(unittest.TestCase):

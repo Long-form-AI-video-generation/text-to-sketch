@@ -3,7 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
+from pathlib import Path
 from typing import Any
+
+import numpy as np
+
+from dataloaders.transforms import TokenSequenceTransform
+
+BENCHMARK_SCHEMA_VERSION = 3
+COMPARISON_SCHEMA_VERSION = 2
 
 LENGTH_BUCKETS = (
     (1, 512, "short"),
@@ -15,6 +24,70 @@ LENGTH_DEFINITION = "non-padding model input tokens, including SOS and EOS"
 ACCURACY_DEFINITION = (
     "target-aligned tokens excluding SOS and padding; missing predictions are incorrect"
 )
+
+
+class BenchmarkTokenTransform:
+    """Remove storage padding before applying the non-truncating token transform."""
+
+    def __init__(self, transform: TokenSequenceTransform, pad_token_id: int) -> None:
+        self.transform = transform
+        self.pad_token_id = pad_token_id
+
+    def __call__(self, sample: dict[str, Any]) -> dict[str, Any]:
+        tokens = np.asarray(sample["tokens"], dtype=np.int64)
+        keep = tokens != self.pad_token_id
+        if keep.all():
+            return self.transform(sample)
+        return self.transform({**sample, "tokens": tokens[keep]})
+
+
+def file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def dataset_file_hashes(root: Path, files: list[Path]) -> dict[str, str]:
+    return {path.relative_to(root).as_posix(): file_sha256(path) for path in files}
+
+
+def dataset_digest(provenance: dict[str, Any]) -> str:
+    identity = {key: provenance[key] for key in (
+        "dataset_build_id", "dataset_registry_sha256", "dataset_dictionary_fingerprint",
+        "dataset_files", "split",
+    )}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+
+
+def target_identity(tokens: np.ndarray, sep_token_id: int) -> dict[str, Any]:
+    tokens = np.ascontiguousarray(tokens, dtype="<i8")
+    return {
+        "target_length": len(tokens),
+        "target_sha256": hashlib.sha256(tokens).hexdigest(),
+        "stroke_count": int(np.count_nonzero(tokens == sep_token_id))
+        + int(len(tokens) > 2 and tokens[-2] != sep_token_id),
+    }
+
+
+def dictionary_layout(metadata: dict[str, Any]) -> dict[str, Any]:
+    return {key: metadata.get(key) for key in (
+        "codebook_size", "motion_token_offset", "pad_token_id", "sep_token_id",
+        "sos_token_id", "eos_token_id", "vocab_size",
+    )}
+
+
+def decoder_layout(size: int) -> dict[str, int]:
+    return {
+        "codebook_size": size,
+        "motion_token_offset": 1,
+        "pad_token_id": 0,
+        "sep_token_id": size + 1,
+        "sos_token_id": size + 2,
+        "eos_token_id": size + 3,
+        "vocab_size": size + 4,
+    }
 
 
 def length_bucket(length: int) -> str:
@@ -67,6 +140,12 @@ def records_by_id(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 def sample_rank(sample_id: str, seed: int) -> str:
     return hashlib.sha256(f"{seed}:{sample_id}".encode()).hexdigest()
+
+
+def comparison_sample(record: dict[str, Any]) -> dict[str, Any]:
+    return {key: record[key] for key in (
+        "sample_id", "length_bucket", "target_length", "target_sha256",
+    )}
 
 
 def select_comparison_samples(

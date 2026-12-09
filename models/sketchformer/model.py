@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from models.sketchformer.config import SketchformerConfig
@@ -121,15 +122,19 @@ class SketchformerModel(nn.Module):
 
         if targets is None:
             targets = strokes
+        if valid_mask is None and self.config.tf_short_sequence_compatibility:
+            token_valid = strokes != self.config.token_dictionary.pad_token_id
+            tf_short_rows = self._tf_short_rows(token_valid, strokes.shape[1])
+            if tf_short_rows is True:
+                valid_mask = token_valid
+            elif isinstance(tf_short_rows, torch.Tensor):
+                valid_mask = token_valid | ~tf_short_rows[:, None]
+        else:
+            tf_short_rows = self._tf_short_rows(valid_mask, strokes.shape[1])
         if valid_mask is None:
-            valid_mask = torch.ones(
-                strokes.shape[:2],
-                dtype=torch.bool,
-                device=strokes.device,
-            )
+            valid_mask = torch.ones(strokes.shape[:2], dtype=torch.bool, device=strokes.device)
 
-        encoded = self.encode(strokes, attention_mask=attention_mask)
-        embedding = self.pool(encoded, valid_mask=valid_mask)
+        encoded, embedding = self._encode_and_pool(strokes, valid_mask, attention_mask, tf_short_rows)
         decoder_targets = targets
         decoder_valid_mask = valid_mask
         loss_targets = None
@@ -156,6 +161,7 @@ class SketchformerModel(nn.Module):
             ),
             valid_mask=valid_mask,
             self_attention_is_causal=False,
+            tf_short_rows=tf_short_rows,
         )
 
         reconstruction = (
@@ -188,6 +194,71 @@ class SketchformerModel(nn.Module):
         encoded_input = self.input_embedding(strokes)
         return self.encoder(encoded_input, attention_mask=attention_mask)
 
+    def _tf_short_rows(
+        self, valid_mask: torch.Tensor | None, input_width: int
+    ) -> bool | torch.Tensor:
+        if not self.config.tf_short_sequence_compatibility:
+            return False
+        width = self.latent_expander.base_length
+        if input_width <= width:
+            return True
+        if valid_mask is None:
+            return False
+        short_rows = ~valid_mask[:, width:].any(dim=1)
+        count = int(short_rows.sum().item())
+        if count == 0:
+            return False
+        if count == short_rows.numel():
+            return True
+        return short_rows
+
+    def _encode_and_pool(
+        self,
+        strokes: torch.Tensor,
+        valid_mask: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        tf_short_rows: bool | torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if tf_short_rows is False:
+            encoded = self.encode(strokes, attention_mask=attention_mask)
+            return encoded, self.pool(encoded, valid_mask=valid_mask)
+
+        input_width = strokes.shape[1]
+        width = self.latent_expander.base_length
+        pad = width - input_width
+        key_valid = valid_mask
+        if pad > 0:
+            # Pad token IDs before embedding, retaining the released pad row and positions.
+            strokes = F.pad(strokes, (0, pad), value=self.config.token_dictionary.pad_token_id)
+            key_valid = F.pad(valid_mask, (0, pad), value=False)
+            if attention_mask is not None:
+                key_pad = pad if attention_mask.shape[-1] != 1 else 0
+                query_pad = pad if attention_mask.ndim > 1 and attention_mask.shape[-2] != 1 else 0
+                padding = (0, key_pad, 0, query_pad) if query_pad else (0, key_pad)
+                if key_pad or query_pad:
+                    attention_mask = F.pad(
+                        attention_mask, padding, value=attention_mask.dtype == torch.bool
+                    )
+
+        # Release padding is a key mask only; the padded query states enter the pool.
+        if isinstance(tf_short_rows, torch.Tensor):
+            key_valid = key_valid | ~tf_short_rows[:, None]
+        key_visibility = key_valid[:, None, None, :]
+        if attention_mask is None:
+            attention_mask = key_visibility
+        elif attention_mask.dtype == torch.bool:
+            attention_mask = attention_mask & key_visibility
+        else:
+            attention_mask = attention_mask.masked_fill(~key_visibility, float("-inf"))
+        encoded = self.encode(strokes, attention_mask=attention_mask)
+        if tf_short_rows is True:
+            embedding = self.pool(encoded[:, :width])
+        else:
+            base_positions = torch.arange(input_width, device=strokes.device) < width
+            pool_mask = valid_mask | (tf_short_rows[:, None] & base_positions)
+            embedding = self.pool(encoded, valid_mask=pool_mask)
+        return encoded[:, :input_width], embedding
+
     def decode(
         self,
         embedding: torch.Tensor,
@@ -197,6 +268,7 @@ class SketchformerModel(nn.Module):
         self_attention_mask: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
         self_attention_is_causal: bool = False,
+        tf_short_rows: bool | torch.Tensor | None = None,
     ) -> torch.Tensor:
         if self._uses_token_input:
             if self.config.decoder_autoregressive:
@@ -216,15 +288,14 @@ class SketchformerModel(nn.Module):
             resolved_memory_length = self.config.max_seq_len
         else:
             resolved_memory_length = int(memory_length or target_input.shape[1])
-        memory = self.latent_expander(embedding, resolved_memory_length)
-        cross_attention_mask = (
-            None
-            if self.config.blind_decoder_mask
-            else self._cross_attention_mask(
-                valid_mask,
-                target_input.shape[1],
-                memory.shape[1],
-            )
+        if tf_short_rows is None:
+            input_width = valid_mask.shape[1] if valid_mask is not None else resolved_memory_length
+            tf_short_rows = self._tf_short_rows(valid_mask, input_width)
+        memory, cross_attention_mask = self._decoder_memory(
+            embedding,
+            resolved_memory_length,
+            tf_short_rows,
+            valid_mask=None if self.config.blind_decoder_mask else valid_mask,
         )
         return self.decoder(
             target_input,
@@ -233,6 +304,30 @@ class SketchformerModel(nn.Module):
             cross_attention_mask=cross_attention_mask,
             self_attention_is_causal=self_attention_is_causal,
         )
+
+    def _decoder_memory(
+        self,
+        embedding: torch.Tensor,
+        memory_length: int,
+        tf_short_rows: bool | torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        memory = self.latent_expander(embedding, memory_length, tf_short_rows=tf_short_rows)
+        if tf_short_rows is True:
+            return memory, None
+        source_mask = self._cross_attention_mask(valid_mask, memory.shape[1])
+        if tf_short_rows is False:
+            return memory, source_mask
+
+        positions = torch.arange(memory.shape[1], device=memory.device)
+        long_visible = positions < memory_length
+        if source_mask is not None:
+            long_visible = long_visible & source_mask[:, 0, 0, :]
+        visible = torch.where(
+            tf_short_rows[:, None], positions < self.latent_expander.base_length, long_visible
+        )
+        return memory, visible[:, None, None, :]
 
     @torch.no_grad()
     def generate(
@@ -258,8 +353,8 @@ class SketchformerModel(nn.Module):
         if valid_mask is None:
             valid_mask = tokens != self.config.token_dictionary.pad_token_id
 
-        encoded = self.encode(tokens, attention_mask=attention_mask)
-        embedding = self.pool(encoded, valid_mask=valid_mask)
+        tf_short_rows = self._tf_short_rows(valid_mask, tokens.shape[1])
+        _, embedding = self._encode_and_pool(tokens, valid_mask, attention_mask, tf_short_rows)
         input_length = int(valid_mask.sum(dim=1).max().item())
         generation_length = int(max_length or input_length)
         generation_length = min(generation_length, self.config.max_seq_len)
@@ -269,6 +364,7 @@ class SketchformerModel(nn.Module):
             embedding,
             max_length=generation_length,
             use_cache=use_cache,
+            tf_short_rows=tf_short_rows,
         )
         return GenerationOutput(
             tokens=generated,
@@ -282,6 +378,7 @@ class SketchformerModel(nn.Module):
         *,
         max_length: int,
         use_cache: bool,
+        tf_short_rows: bool | torch.Tensor,
     ) -> torch.Tensor:
         token_config = self.config.token_dictionary
         batch_size = embedding.shape[0]
@@ -293,7 +390,7 @@ class SketchformerModel(nn.Module):
             device=device,
         )
         finished = torch.zeros(batch_size, dtype=torch.bool, device=device)
-        memory = self.latent_expander(embedding, max_length)
+        memory, cross_attention_mask = self._decoder_memory(embedding, max_length, tf_short_rows)
         caches = None
 
         for position in range(max_length - 1):
@@ -302,12 +399,15 @@ class SketchformerModel(nn.Module):
                     generated[:, -1:],
                     position_offset=position,
                 )
-                decoded, caches = self.decoder.forward_step(decoder_input, memory, caches)
+                decoded, caches = self.decoder.forward_step(
+                    decoder_input, memory, caches, cross_attention_mask=cross_attention_mask
+                )
             else:
                 decoder_input = self.target_embedding(generated)
                 decoded = self.decoder(
                     decoder_input,
                     memory,
+                    cross_attention_mask=cross_attention_mask,
                     self_attention_is_causal=True,
                 )
                 decoded = decoded[:, -1:]
@@ -363,7 +463,6 @@ class SketchformerModel(nn.Module):
     @staticmethod
     def _cross_attention_mask(
         valid_mask: torch.Tensor | None,
-        target_length: int,
         source_length: int,
     ) -> torch.Tensor | None:
         if valid_mask is None:
@@ -379,4 +478,4 @@ class SketchformerModel(nn.Module):
             source_mask = torch.cat([source_mask, pad], dim=1)
         elif source_mask.shape[1] > source_length:
             source_mask = source_mask[:, :source_length]
-        return source_mask.unsqueeze(1).expand(batch_size, target_length, source_length).unsqueeze(1)
+        return source_mask[:, None, None, :]

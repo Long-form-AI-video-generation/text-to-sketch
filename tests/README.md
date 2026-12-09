@@ -28,10 +28,10 @@ Run all tests:
 python -B -m unittest discover -s tests
 ```
 
-Run the deterministic periodic long-sequence eval:
+Run the CPU fixtures for long sequences, parity, and the five-bin audit:
 
 ```bash
-python -B evals/long_sequence_eval.py
+python -B -m unittest tests.test_long_sequence tests.test_pretrained_parity tests.test_long_sequence_eval
 ```
 
 Run the serial/parallel preprocessing equivalence eval:

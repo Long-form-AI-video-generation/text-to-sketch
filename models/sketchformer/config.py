@@ -158,6 +158,7 @@ class SketchformerConfig:
     pool_hidden_dim: int = 256
     latent_expander_mode: str = "projected_position"
     latent_expander_base_length: int | None = None
+    tf_short_sequence_compatibility: bool = False
     pen_embedding_dim: int = 32
     combine_method: str = "add"
     positional_encoding: PositionalEncodingConfig = field(
@@ -220,6 +221,9 @@ class SketchformerConfig:
                 int(architecture["latent_expander_base_length"])
                 if architecture.get("latent_expander_base_length") is not None
                 else None
+            ),
+            tf_short_sequence_compatibility=bool(
+                _get(architecture, "tf_short_sequence_compatibility", False)
             ),
             pen_embedding_dim=int(_get(embedding, "pen_embedding_dim", 32)),
             combine_method=str(_get(embedding, "combine_method", "add")),
@@ -289,6 +293,12 @@ class SketchformerConfig:
                 raise ValueError("latent_expander_base_length must be positive")
             if self.latent_expander_base_length > self.max_seq_len:
                 raise ValueError("latent_expander_base_length exceeds max_seq_len")
+        if self.tf_short_sequence_compatibility and (
+            self.input_mode == "stroke3" or self.latent_expander_mode != "tf_dense"
+        ):
+            raise ValueError(
+                "tf_short_sequence_compatibility requires tok-dict input and tf_dense expansion"
+            )
 
     @property
     def pool_output_dim(self) -> int:

@@ -1,12 +1,6 @@
-"""Conversion fidelity and parity analysis between TensorFlow and PyTorch.
+"""Mask-aware numeric logit comparison, not an attestation of framework provenance.
 
-Evaluates whether model checkpoint conversion (TensorFlow -> PyTorch) preserved
-numerical parity:
-- Flattened logit cosine similarity (target >= 0.999)
-- Token argmax agreement rate (target >= 0.99)
-- Top-k candidate agreement (top-3, top-5)
-- Maximum absolute logit difference
-- Parameter count and norm checks
+Only ``scripts.sketchformer.parity_check verify`` runs both model exporters.
 """
 
 from __future__ import annotations
@@ -14,7 +8,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
-import sys
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -24,20 +18,15 @@ import torch
 import torch.nn.functional as F
 
 
-def _add_project_to_path() -> Path:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "pyproject.toml").exists() and (parent / "configs").exists():
-            sys.path.insert(0, str(parent))
-            return parent
-    raise RuntimeError("Could not find project root directory.")
 
-
-PROJECT_ROOT = _add_project_to_path()
-
-
-# ---------------------------------------------------------------------------
-# Core Parity Metrics
-# ---------------------------------------------------------------------------
+def validate_thresholds(min_cosine: float, min_agreement: float,
+                        max_abs_diff: float | None = None) -> None:
+    if not -1 <= min_cosine <= 1:
+        raise ValueError("min_cosine must be finite and between -1 and 1")
+    if not 0 <= min_agreement <= 1:
+        raise ValueError("min_agreement must be finite and between 0 and 1")
+    if max_abs_diff is not None and (not math.isfinite(max_abs_diff) or max_abs_diff < 0):
+        raise ValueError("max_abs_diff must be finite and nonnegative")
 
 
 def compute_parity_metrics(
@@ -46,6 +35,8 @@ def compute_parity_metrics(
     *,
     min_cosine: float = 0.999,
     min_agreement: float = 0.99,
+    max_abs_diff: float | None = None,
+    require_all_predictions_match: bool = False,
     top_k: int = 5,
     valid_mask: torch.Tensor | np.ndarray | None = None,
     lengths: torch.Tensor | np.ndarray | None = None,
@@ -69,6 +60,7 @@ def compute_parity_metrics(
     -------
     dict with parity metrics and pass/fail status.
     """
+    validate_thresholds(min_cosine, min_agreement, max_abs_diff)
     candidate = torch.as_tensor(candidate_logits, dtype=torch.float32).detach().cpu()
     reference = torch.as_tensor(reference_logits, dtype=torch.float32).detach().cpu()
 
@@ -87,8 +79,9 @@ def compute_parity_metrics(
     if top_k < 1:
         raise ValueError("top_k must be positive")
     position_mask = _position_mask(candidate.shape[:-1], valid_mask, lengths)
-    cand_flat = candidate.reshape(-1, candidate.shape[-1])[position_mask.reshape(-1)]
-    ref_flat = reference.reshape(-1, reference.shape[-1])[position_mask.reshape(-1)]
+    mask = position_mask.reshape(-1)
+    cand_flat = candidate.reshape(-1, candidate.shape[-1])[mask].double()
+    ref_flat = reference.reshape(-1, reference.shape[-1])[mask].double()
     if not cand_flat.numel():
         raise ValueError("No valid logit positions to compare")
     if not torch.isfinite(cand_flat).all() or not torch.isfinite(ref_flat).all():
@@ -109,8 +102,8 @@ def compute_parity_metrics(
     # 3. Top-1 argmax agreement
     cand_argmax = cand_flat.argmax(dim=-1)
     ref_argmax = ref_flat.argmax(dim=-1)
-    matches = (cand_argmax == ref_argmax).float()
-    argmax_agreement = float(matches.mean().item())
+    matches = cand_argmax == ref_argmax
+    argmax_agreement = int(matches.sum()) / num_positions
 
     # 4. Top-k agreement (is reference top-1 in candidate's top-k?)
     k_actual = min(top_k, vocab_size)
@@ -121,12 +114,28 @@ def compute_parity_metrics(
 
     # 5. Numerical difference statistics
     abs_diff = torch.abs(cand_flat - ref_flat)
-    max_abs_diff = float(abs_diff.max().item())
+    max_difference = float(abs_diff.max().item())
     mean_abs_diff = float(abs_diff.mean().item())
     rms_diff = float(torch.sqrt(torch.mean(abs_diff**2)).item())
 
-    # 6. Pass / Fail evaluation
-    passed = bool(global_cosine >= min_cosine and argmax_agreement >= min_agreement)
+    cosine_passed = global_cosine >= min_cosine
+    agreement_passed = argmax_agreement >= min_agreement
+    thresholds = {
+        "min_cosine": min_cosine,
+        "min_argmax_agreement": min_agreement,
+        "cosine_passed": cosine_passed,
+        "agreement_passed": agreement_passed,
+    }
+    passed = cosine_passed and agreement_passed
+    if require_all_predictions_match:
+        same_predictions = bool(matches.all())
+        thresholds["all_predictions_match"] = same_predictions
+        passed = passed and same_predictions
+    if max_abs_diff is not None:
+        absolute_difference_passed = max_difference <= max_abs_diff
+        thresholds["max_absolute_difference"] = max_abs_diff
+        thresholds["absolute_difference_passed"] = absolute_difference_passed
+        passed = passed and absolute_difference_passed
 
     return {
         "status": "PASS" if passed else "FAIL",
@@ -139,16 +148,11 @@ def compute_parity_metrics(
             "min_position_cosine": round(min_pos_cosine, 6),
             "argmax_agreement": round(argmax_agreement, 6),
             f"top_{k_actual}_agreement": round(topk_agreement, 6),
-            "max_absolute_difference": round(max_abs_diff, 6),
+            "max_absolute_difference": round(max_difference, 6),
             "mean_absolute_difference": round(mean_abs_diff, 6),
             "rms_difference": round(rms_diff, 6),
         },
-        "thresholds": {
-            "min_cosine": min_cosine,
-            "min_argmax_agreement": min_agreement,
-            "cosine_passed": bool(global_cosine >= min_cosine),
-            "agreement_passed": bool(argmax_agreement >= min_agreement),
-        },
+        "thresholds": thresholds,
     }
 
 
@@ -248,7 +252,10 @@ def evaluate_logits_files(
         "candidate_sha256": _file_hash(candidate_path),
         "reference_sha256": _file_hash(reference_path),
         "validity_source": validity_source,
+        "verification": "unverified_numeric_comparison_not_tf_parity",
         **results,
+        "numeric_status": results["status"],
+        "status": "UNVERIFIED",
     }
     if mask is not None:
         report["valid_mask_sha256"] = hashlib.sha256(mask.numpy().tobytes()).hexdigest()
@@ -261,6 +268,7 @@ def evaluate_logits_files(
         )
         print(f"[conversion_fidelity] saved report to {report_path}")
     return report
+
 
 
 def _file_hash(path: Path) -> str:
@@ -297,7 +305,7 @@ def _load_array(path: Path) -> np.ndarray:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Verify TensorFlow to PyTorch checkpoint conversion fidelity."
+        description="Compare saved logits numerically without verifying model provenance."
     )
     parser.add_argument(
         "--candidate-logits",
@@ -354,13 +362,15 @@ def main() -> int:
             valid_mask_path=args.valid_mask,
             lengths_path=args.lengths,
         )
-        status = report["status"]
+        status = report["numeric_status"]
         cosine = report["metrics"]["global_cosine_similarity"]
         agreement = report["metrics"]["argmax_agreement"]
-        print(f"\n[conversion_fidelity] Result: {status}")
+        print(f"\n[conversion_fidelity] UNVERIFIED numeric result: {status}")
         print(f"  Cosine Similarity: {cosine:.6f} (target >= {args.min_cosine})")
         print(f"  Argmax Agreement : {agreement:.6f} (target >= {args.min_agreement})")
-        return 0 if status == "PASS" else 1
+        print("  No checkpoint, codebook, sample, or TensorFlow identity was verified.")
+        print("  Use scripts.sketchformer.parity_check verify to run both models.")
+        return 1
 
     print(
         "[conversion_fidelity] Error: Please provide both --candidate-logits and --reference-logits."

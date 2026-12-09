@@ -13,6 +13,7 @@ import json
 import subprocess
 import sys
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -33,13 +34,23 @@ import torch
 
 from evals.benchmark_common import (
     ACCURACY_DEFINITION,
+    BENCHMARK_SCHEMA_VERSION,
+    COMPARISON_SCHEMA_VERSION,
     LENGTH_DEFINITION,
+    BenchmarkTokenTransform,
+    comparison_sample,
+    dataset_digest,
+    dataset_file_hashes,
+    decoder_layout,
+    dictionary_layout,
+    file_sha256,
     length_bucket,
     length_bucket_range,
     records_by_id,
     sample_metadata,
     sample_rank,
     select_comparison_samples,
+    target_identity,
 )
 from builders import build_loss, build_model, maybe_compile_model
 from builders.config_utils import get_nested
@@ -51,7 +62,8 @@ from metrics.sketchformer.free_running import (
 from metrics.sketchformer.reconstruction import (
     collect_generated_reconstruction_examples,
 )
-from prep_data.sketch_token.create_token_dict import load_codebook_from_dir
+from models.sketchformer.config import TokenDictionaryConfig
+from prep_data.sketch_token.create_token_dict import load_codebook_with_fingerprint
 from scripts.sketchformer.config import (
     compose_training_config,
     limited,
@@ -65,15 +77,6 @@ from scripts.sketchformer.train import (
 )
 
 
-def _file_sha256(path: Path) -> str:
-    """Compute SHA-256 hash of a file."""
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(8192), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _config_hash(config: dict[str, Any]) -> str:
     """Deterministic hash of the configuration dictionary."""
     config_str = json.dumps(config, sort_keys=True, default=str)
@@ -81,13 +84,28 @@ def _config_hash(config: dict[str, Any]) -> str:
 
 
 def _load_model_checkpoint(
-    path: Path, model: torch.nn.Module, strict: bool = True
+    path: Path,
+    model: torch.nn.Module,
+    strict: bool = True,
+    *,
+    codebook_sha256: str | None = None,
+    token_layout: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Load model weights supporting both .safetensors and torch checkpoints."""
     if path.suffix == ".safetensors":
-        from safetensors.torch import load_file
+        from safetensors import safe_open
 
-        state_dict = load_file(str(path))
+        with safe_open(str(path), framework="pt", device="cpu") as checkpoint:
+            metadata = checkpoint.metadata() or {}
+            recorded_hash = metadata.get("codebook_sha256")
+            if codebook_sha256 is not None and recorded_hash is not None:
+                if recorded_hash != codebook_sha256:
+                    raise ValueError("Checkpoint was converted with a different codebook")
+            recorded_layout = metadata.get("token_layout_json")
+            if token_layout is not None and recorded_layout is not None:
+                if json.loads(recorded_layout) != token_layout:
+                    raise ValueError("Checkpoint token layout differs from the dataset")
+            state_dict = {key: checkpoint.get_tensor(key) for key in checkpoint.keys()}
     else:
         checkpoint = torch.load(path, map_location="cpu")
         if isinstance(checkpoint, dict):
@@ -108,18 +126,13 @@ def _load_model_checkpoint(
     }
 
 
-def _load_codebook(config: dict[str, Any]) -> np.ndarray:
-    """Load the token codebook from config paths."""
-    codebook_dir = get_nested(config, "data.format.token_dictionary.codebook_dir")
-    codebook_path = get_nested(config, "data.format.token_dictionary.codebook_path")
-    if codebook_dir:
-        codebook, _metadata = load_codebook_from_dir(PROJECT_ROOT / codebook_dir)
-        return codebook
-    if codebook_path:
-        path = Path(codebook_path)
-        if not path.is_absolute():
-            path = PROJECT_ROOT / path
-        return np.load(path)
+def _codebook_path(config: dict[str, Any]) -> Path:
+    directory = get_nested(config, "data.format.token_dictionary.codebook_dir")
+    path = get_nested(config, "data.format.token_dictionary.codebook_path")
+    if directory:
+        return PROJECT_ROOT / directory / "codebook.npy"
+    if path:
+        return PROJECT_ROOT / path
     raise ValueError(
         "Benchmark evaluation requires "
         "data.format.token_dictionary.codebook_dir or codebook_path"
@@ -130,16 +143,13 @@ def _annotate_record(
     batch: dict[str, Any], row: int, sep_token_id: int = 1001
 ) -> dict[str, Any]:
     length = int(batch["lengths"][row])
-    tokens = batch["targets"][row, :length].detach().cpu().numpy().astype(np.int64)
+    tokens = batch["targets"][row, :length].detach().cpu().numpy()
     return {
         **sample_metadata(batch, row),
-        "target_length": length,
+        **target_identity(tokens, sep_token_id),
         "length_bucket": length_bucket(length),
         "length_bucket_range": length_bucket_range(length),
-        "target_sha256": hashlib.sha256(tokens.tobytes()).hexdigest(),
         "accuracy_definition": ACCURACY_DEFINITION,
-        "stroke_count": int(np.sum(tokens == sep_token_id))
-        + int(len(tokens) > 2 and tokens[-2] != sep_token_id),
     }
 
 
@@ -299,9 +309,14 @@ def run_free_running(
     with torch.no_grad():
         for batch in limited(loader, limit_batches):
             batch = move_to_device(batch, device)
+            generation_limit = (
+                max_generation_length
+                if max_generation_length is not None
+                else int(batch["lengths"].max())
+            )
             with _autocast_context(device, precision):
                 generation = raw_model.generate(
-                    batch, max_length=max_generation_length, use_cache=True
+                    batch, max_length=generation_limit, use_cache=True
                 )
             batch_records = free_running_reconstruction_records(
                 generation.tokens,
@@ -323,13 +338,10 @@ def run_free_running(
                     raise ValueError("Benchmark sample has no scorable target tokens")
                 record.update(_annotate_record(batch, row, sep_token_id))
                 record["token_accuracy"] = float(np.mean((target == aligned)[mask]))
-                generation_limit = (
-                    max_generation_length
-                    if max_generation_length is not None
-                    else int(batch["lengths"].max())
-                )
+                record["generated_length"] = len(pred)
+                record["generation_limit"] = generation_limit
                 record["max_length_hit"] = float(
-                    not record["eos_rate"] and len(pred) >= generation_limit
+                    not record["eos_rate"] and len(pred) == generation_limit
                 )
                 if save_predictions:
                     record["target_tokens"] = target.tolist()
@@ -365,6 +377,7 @@ def run_free_running(
     by_id = records_by_id(all_records)
     if comparison_ids is None:
         selection = select_comparison_samples(all_records, num_plots, seed)
+        selection = [comparison_sample(by_id[row["sample_id"]]) for row in selection]
     else:
         if len(requested) != len(comparison_ids):
             raise ValueError("Comparison manifest contains duplicate sample IDs")
@@ -372,10 +385,7 @@ def run_free_running(
             raise ValueError(
                 "Comparison manifest includes samples absent from this evaluation"
             )
-        selection = [
-            {k: by_id[key][k] for k in ("sample_id", "length_bucket", "target_length")}
-            for key in comparison_ids
-        ]
+        selection = [comparison_sample(by_id[key]) for key in comparison_ids]
     examples = [candidates[r["sample_id"]] for r in selection]
     summary = _fr_summary(all_records)
     elapsed = time.perf_counter() - start_time
@@ -402,7 +412,7 @@ def run_free_running(
 def build_provenance(
     args: argparse.Namespace,
     config: dict[str, Any],
-    codebook_path: Path | None = None,
+    codebook_sha256: str,
     seed: int | None = None,
 ) -> dict[str, Any]:
     """Build a provenance block for full reproducibility."""
@@ -422,16 +432,15 @@ def build_provenance(
         "split": args.split,
         "seed": int(effective_seed),
         "config_hash": _config_hash(config),
-        "data_root": config["data"]["dataset"]["root"],
+        "codebook_sha256": codebook_sha256,
         "max_generation_length": args.max_generation_length,
+        "generation_length_policy": (
+            "fixed" if args.max_generation_length is not None else "batch-longest-target"
+        ),
         "limit_batches": args.limit_batches,
     }
-    if codebook_path and codebook_path.exists():
-        provenance["codebook_sha256"] = _file_sha256(codebook_path)
     if args.checkpoint:
-        ckpt_path = PROJECT_ROOT / args.checkpoint
-        if ckpt_path.exists():
-            provenance["checkpoint_sha256"] = _file_sha256(ckpt_path)
+        provenance["checkpoint_sha256"] = file_sha256(PROJECT_ROOT / args.checkpoint)
 
     # GPU info for the actual selected device.
     selected_device = resolve_device(getattr(args, "device", "auto"))
@@ -479,7 +488,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto")
     parser.add_argument("--precision", default=None)
     parser.add_argument("--limit-batches", type=parse_batch_limit, default=1.0)
-    parser.add_argument("--max-generation-length", type=int, default=None)
+    parser.add_argument(
+        "--max-generation-length",
+        type=int,
+        help="Fixed generation budget (including SOS/EOS); required for a length-bin audit.",
+    )
     parser.add_argument("--num-plots", type=int, default=50)
     parser.add_argument(
         "--output-dir",
@@ -566,24 +579,11 @@ def _prepare_loader(config: dict[str, Any], split: str, seed: int):
     return datamodule.test_dataloader()
 
 
-class BenchmarkTokenTransform:
-    """Remove storage padding before the existing non-truncating token transform."""
-
-    def __init__(self, transform, pad_token_id):
-        self.transform = transform
-        self.pad_token_id = pad_token_id
-
-    def __call__(self, sample):
-        sample = dict(sample)
-        tokens = np.asarray(sample["tokens"])
-        sample["tokens"] = tokens[tokens != self.pad_token_id]
-        return self.transform(sample)
-
-
-def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+def _write_jsonl(path: Path, records: list[dict[str, Any]]) -> str:
     with path.open("w", encoding="utf-8") as stream:
         for record in records:
             stream.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+    return file_sha256(path)
 
 
 def main() -> int:
@@ -648,61 +648,72 @@ def main() -> int:
             f"Run artifacts already exist for {run_name}; choose a new --run-name to preserve the baseline"
         )
     loader = _prepare_loader(config, args.split, seed)
+    dataset = loader.dataset
+    metadata = dataset.metadata
+    codebook, codebook_sha256 = load_codebook_with_fingerprint(_codebook_path(config))
+    dictionary_fingerprint = metadata.get("dictionary_fingerprint")
+    if dictionary_fingerprint != codebook_sha256:
+        raise ValueError("Published dataset dictionary fingerprint differs from the codebook")
+    layout = asdict(TokenDictionaryConfig.from_mapping(
+        config["data"]["format"]["token_dictionary"]
+    ))
     raw_model = build_model(config["model"])
+    model_config = asdict(raw_model.config)
+    if layout != dictionary_layout(metadata) or layout != model_config["token_dictionary"]:
+        raise ValueError("Model and dataset token layouts differ")
+    expected = layout["codebook_size"]
+    if layout != decoder_layout(expected):
+        raise ValueError("Token layout differs from the tok-dict decoder layout")
+    if codebook.shape != (expected, 2) or not np.isfinite(codebook).all():
+        raise ValueError(f"Codebook must contain {expected} finite two-dimensional vectors")
     checkpoint_load = None
     if args.checkpoint:
         checkpoint_load = _load_model_checkpoint(
             PROJECT_ROOT / args.checkpoint,
             raw_model,
             strict=not args.allow_partial_checkpoint,
+            codebook_sha256=codebook_sha256,
+            token_layout=layout,
         )
         print(f"[benchmark] loaded checkpoint: {args.checkpoint}")
     model = maybe_compile_model(raw_model.to(device), config["model"])
     loss_fn = build_loss(config["optimizer"]).to(device)
-    codebook = None
-    codebook_path = None
-    if "free-running" in args.modes:
-        codebook = _load_codebook(config)
-        expected = int(config["data"]["format"]["token_dictionary"]["codebook_size"])
-        if codebook.shape != (expected, 2) or not np.isfinite(codebook).all():
-            raise ValueError(
-                f"Codebook must contain {expected} finite two-dimensional vectors matching the model token layout"
-            )
-        directory = get_nested(config, "data.format.token_dictionary.codebook_dir")
-        codebook_path = PROJECT_ROOT / (
-            str(Path(directory) / "codebook.npy")
-            if directory
-            else get_nested(config, "data.format.token_dictionary.codebook_path")
-        )
-    provenance = build_provenance(args, config, codebook_path, seed=seed)
+    provenance = build_provenance(args, config, codebook_sha256, seed=seed)
+    build_id = metadata["build_id"]
     provenance.update(
         {
             "length_definition": LENGTH_DEFINITION,
             "accuracy_definition": ACCURACY_DEFINITION,
             "effective_precision": precision.effective,
             "device": str(device),
+            "model_config": model_config,
+            "data_root": str(dataset.root),
+            "dataset_build_id": build_id,
+            "dataset_dictionary_fingerprint": dictionary_fingerprint,
+            "dataset_registry_sha256": file_sha256(dataset.root / "versions" / build_id / "meta.npz"),
+            "dataset_files": dataset_file_hashes(dataset.root, dataset.files),
             "checkpoint_load": checkpoint_load,
             "random_initialization": not bool(args.checkpoint),
         }
     )
-    files = sorted(loader.dataset.files)
-    provenance["dataset_files"] = {p.name: _file_sha256(p) for p in files}
-    provenance["dataset_sha256"] = hashlib.sha256(
-        json.dumps(provenance["dataset_files"], sort_keys=True).encode(),
-    ).hexdigest()
-    comparison_ids = None
+    provenance["dataset_sha256"] = dataset_digest(provenance)
+    comparison_rows = None
     selection_seed = seed
     if args.comparison_manifest:
-        manifest = json.loads(Path(args.comparison_manifest).read_text())
-        if manifest.get("dataset_sha256") != provenance["dataset_sha256"]:
-            raise ValueError(
-                "Comparison manifest belongs to a different dataset snapshot"
-            )
-        if manifest.get("length_definition") != LENGTH_DEFINITION:
-            raise ValueError("Comparison manifest uses a different length definition")
-        comparison_ids = [row["sample_id"] for row in manifest["samples"]]
-        selection_seed = int(manifest["seed"])
-    report = {"schema_version": 2, "provenance": provenance}
+        manifest = json.loads(args.comparison_manifest.read_text(encoding="utf-8"))
+        if (
+            manifest.get("schema_version") != COMPARISON_SCHEMA_VERSION
+            or manifest.get("dataset_sha256") != provenance["dataset_sha256"]
+            or manifest.get("length_definition") != LENGTH_DEFINITION
+        ):
+            raise ValueError("Comparison manifest belongs to a different benchmark schema or dataset snapshot")
+        comparison_rows = manifest.get("samples")
+        if not isinstance(comparison_rows, list) or not comparison_rows:
+            raise ValueError("Comparison manifest requires at least one sample")
+        selection_seed = manifest.get("seed")
+        if type(selection_seed) is not int or selection_seed < 0:
+            raise ValueError("Comparison manifest seed must be a nonnegative integer")
+    report = {"schema_version": BENCHMARK_SCHEMA_VERSION, "provenance": provenance}
     output_dir.mkdir(parents=True, exist_ok=True)
     tf_records = []
     if device.type == "cuda":
@@ -728,7 +739,7 @@ def main() -> int:
         tf_records = tf_results.pop("per_sample_records")
         latent_vectors = tf_results.pop("latent_vectors", None)
         tf_path = output_dir / f"{run_name}_teacher_forced_per_sample.jsonl"
-        _write_jsonl(tf_path, tf_records)
+        tf_results["per_sample_sha256"] = _write_jsonl(tf_path, tf_records)
         tf_results["per_sample_path"] = tf_path.name
         report["teacher_forced"] = tf_results
         if latent_vectors is not None:
@@ -744,8 +755,8 @@ def main() -> int:
                 ),
             )
             report["teacher_forced"]["latent_vectors_path"] = latent_path.name
-    examples = []
     if "free-running" in args.modes:
+        provenance["selection_seed"] = selection_seed
         print("[benchmark] Running free-running evaluation...")
         fr_results, examples = run_free_running(
             model,
@@ -770,8 +781,11 @@ def main() -> int:
             max_generation_length=args.max_generation_length,
             num_plots=args.num_plots,
             save_predictions=args.save_predictions,
-            seed=seed,
-            comparison_ids=comparison_ids,
+            seed=selection_seed,
+            comparison_ids=(
+                [row["sample_id"] for row in comparison_rows]
+                if comparison_rows is not None else None
+            ),
         )
         per_sample = fr_results.pop("per_sample_records")
         if (
@@ -780,14 +794,16 @@ def main() -> int:
         ):
             raise ValueError("TF and FR modes evaluated different samples")
         per_sample_path = output_dir / f"{run_name}_per_sample.jsonl"
-        _write_jsonl(per_sample_path, per_sample)
+        fr_results["per_sample_sha256"] = _write_jsonl(per_sample_path, per_sample)
         fr_results["per_sample_path"] = per_sample_path.name
         selection = fr_results.pop("comparison_samples")
+        if comparison_rows is not None and selection != comparison_rows:
+            raise ValueError("Comparison manifest sample identity differs from the evaluated dataset")
         selection_path = output_dir / f"{run_name}_comparison_manifest.json"
         selection_path.write_text(
             json.dumps(
                 {
-                    "schema_version": 1,
+                    "schema_version": COMPARISON_SCHEMA_VERSION,
                     "seed": selection_seed,
                     "length_definition": LENGTH_DEFINITION,
                     "dataset_sha256": provenance["dataset_sha256"],
@@ -796,16 +812,24 @@ def main() -> int:
                 indent=2,
             )
         )
+        fr_results["comparison_manifest_sha256"] = file_sha256(selection_path)
         fr_results["comparison_manifest_path"] = selection_path.name
+        plots = []
+        if examples:
+            from metrics.sketchformer.visualisation import save_reconstruction_examples
+
+            paths = save_reconstruction_examples(examples, output_dir / f"{run_name}_plots")
+            plots = [
+                {"sample_id": example.sample_id, "path": path.relative_to(output_dir).as_posix(),
+                 "sha256": file_sha256(path)}
+                for example, path in zip(examples, paths, strict=True)
+            ]
+        fr_results["comparison_plots"] = plots
         report["free_running"] = fr_results
     if device.type == "cuda":
         provenance["peak_gpu_memory_mb"] = (
             torch.cuda.max_memory_allocated(device) / 1024 / 1024
         )
-    if examples:
-        from metrics.sketchformer.visualisation import save_reconstruction_examples
-
-        save_reconstruction_examples(examples, output_dir / f"{run_name}_plots")
     report_path.write_text(
         json.dumps(report, indent=2, allow_nan=False), encoding="utf-8"
     )

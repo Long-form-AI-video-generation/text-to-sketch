@@ -86,20 +86,18 @@ class DatasetSnapshot:
                 if self.metadata_path != self.root / version / "meta.npz":
                     raise ValueError(f"Metadata path does not match build {build_id}: {self.metadata_path}")
                 pending = self.root / version / ".pending_activation"
-                archive = self.metadata
+                # The active pointer can prove activation, not replace the archive.
                 if pending.exists():
                     active = _read_metadata(active_path)
-                    if (
+                    if pending.exists() and not (
                         active.get("schema_version") == 3
                         and active.get("format") in TOKEN_FORMATS
                         and active.get("is_published")
                         and active.get("build_id") == build_id
                     ):
-                        self.metadata = active
-                    elif pending.exists():
                         raise self.unpublished(f"Build {build_id} has not been activated.")
                 if (
-                    self.metadata is archive and archive_identity is not None
+                    archive_identity is not None
                     and _file_identity(self.metadata_path) != archive_identity
                 ):
                     raise self.unpublished(f"Build {build_id} changed while opening its archive.")

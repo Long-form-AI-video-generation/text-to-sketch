@@ -44,7 +44,17 @@ class LatentExpander(nn.Module):
         else:
             raise ValueError("mode must be one of: projected_position, tf_dense")
 
-    def forward(self, latent: torch.Tensor, sequence_length: int) -> torch.Tensor:
+    def _expand_base(self, latent: torch.Tensor) -> torch.Tensor:
+        """Apply the released dense layer without interpolation or a long residual."""
+        return self.expand_layer(latent.unsqueeze(2)).transpose(1, 2)
+
+    def forward(
+        self,
+        latent: torch.Tensor,
+        sequence_length: int,
+        *,
+        tf_short_rows: bool | torch.Tensor = False,
+    ) -> torch.Tensor:
         if sequence_length > self.max_length:
             raise ValueError(
                 f"Sequence length {sequence_length} exceeds latent expander capacity {self.max_length}"
@@ -54,7 +64,10 @@ class LatentExpander(nn.Module):
             memory = self.latent_projection(latent).unsqueeze(1)
             return memory + self.position(positions).unsqueeze(0)
 
-        expanded = self.expand_layer(latent.unsqueeze(2)).transpose(1, 2)
+        base = self._expand_base(latent)
+        if tf_short_rows is True:
+            return base
+        expanded = base
         if sequence_length != self.base_length:
             expanded = F.interpolate(
                 expanded.transpose(1, 2),
@@ -67,6 +80,13 @@ class LatentExpander(nn.Module):
             bias = _resize_position_parameter(self.long_bias, sequence_length)
             residual = F.linear(latent.unsqueeze(2), weight, bias).transpose(1, 2)
             expanded = expanded + residual
+        # Keep long rows on their original expansion grid, even when generation
+        # requests fewer memory positions than short rows require.
+        if isinstance(tf_short_rows, torch.Tensor):
+            if sequence_length < self.base_length:
+                expanded = F.pad(expanded, (0, 0, 0, self.base_length - sequence_length))
+            prefix = expanded[:, :self.base_length]
+            expanded[:, :self.base_length] = torch.where(tf_short_rows[:, None, None], base, prefix)
         return expanded
 
 
@@ -167,6 +187,8 @@ class DecoderBlock(nn.Module):
         x: torch.Tensor,
         memory: torch.Tensor,
         cache: DecoderLayerCache | None = None,
+        *,
+        cross_attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, DecoderLayerCache]:
         """Decode new positions using cached self and cross-attention states."""
 
@@ -187,6 +209,7 @@ class DecoderBlock(nn.Module):
                 memory,
                 cache=cache.cross_key_value,
                 static_key_value=True,
+                attention_mask=cross_attention_mask,
             )
             x = x + self.dropout2(cross_output)
             x = x + self.dropout3(self.ffn(self.norm3(x)))
@@ -204,6 +227,7 @@ class DecoderBlock(nn.Module):
                 memory,
                 cache=cache.cross_key_value,
                 static_key_value=True,
+                attention_mask=cross_attention_mask,
             )
             x = self.norm2(x + self.dropout2(cross_output))
             x = self.norm3(x + self.dropout3(self.ffn(x)))
@@ -259,6 +283,8 @@ class StrokeDecoder(nn.Module):
         x: torch.Tensor,
         memory: torch.Tensor,
         caches: list[DecoderLayerCache] | None = None,
+        *,
+        cross_attention_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[DecoderLayerCache]]:
         """Decode incremental positions with one cache per decoder layer."""
 
@@ -268,6 +294,8 @@ class StrokeDecoder(nn.Module):
             raise ValueError("Decoder cache count does not match decoder layer count")
         updated: list[DecoderLayerCache] = []
         for layer, cache in zip(self.layers, caches):
-            x, layer_cache = layer.forward_step(x, memory, cache)
+            x, layer_cache = layer.forward_step(
+                x, memory, cache, cross_attention_mask=cross_attention_mask
+            )
             updated.append(layer_cache)
         return self.final_norm(x), updated

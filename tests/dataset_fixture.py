@@ -32,6 +32,8 @@ def write_token_build(
     valid: Sequence[Sample] = (),
     test: Sequence[Sample] = (),
     manifest: Path | None = None,
+    dictionary_fingerprint: str | None = None,
+    token_layout: dict[str, int] | None = None,
     activate: bool = True,
 ) -> Path:
     version = root / "versions" / build_id
@@ -45,6 +47,10 @@ def write_token_build(
         "schema_version": 3, "build_id": build_id, "format": "tok_dict",
         "is_published": True, "report_file": report.relative_to(root).as_posix(),
     }
+    if dictionary_fingerprint is not None:
+        metadata["dictionary_fingerprint"] = dictionary_fingerprint
+    if token_layout is not None:
+        metadata.update(token_layout)
     for split, samples in (("train", train), ("valid", valid), ("test", test)):
         chunk = version / ("train_000.npz" if split == "train" else f"{split}.npz")
         ids = [sample_id for sample_id, _ in samples]
