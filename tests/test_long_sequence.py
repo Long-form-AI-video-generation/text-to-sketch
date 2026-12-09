@@ -10,6 +10,7 @@ from core.trainer import average_logs
 from dataloaders.datamodule import TokenBudgetBatchSampler
 from dataloaders.masks import build_sequence_masks
 from dataloaders.transforms import TokenSequenceTransform
+from evals.conversion_fidelity import compute_parity_metrics
 from metrics.sketchformer.free_running import free_running_reconstruction_metrics
 from models.sketchformer.config import (
     PositionalEncodingConfig,
@@ -25,7 +26,6 @@ from scripts.sketchformer.curriculum import (
     resume_epoch_for_stage,
     set_trainable_scope,
 )
-from scripts.sketchformer.parity_check import parity_metrics
 
 
 def _tiny_token_model() -> SketchformerModel:
@@ -138,10 +138,8 @@ class LongSequenceTest(unittest.TestCase):
         with torch.no_grad():
             extended_logits = extended(batch).reconstruction.token_logits
             reference_logits = reference(batch).reconstruction.token_logits
-        cosine, agreement = parity_metrics(extended_logits, reference_logits)
-
-        self.assertGreaterEqual(cosine, 0.999)
-        self.assertGreaterEqual(agreement, 0.99)
+        report = compute_parity_metrics(extended_logits, reference_logits)
+        self.assertEqual(report["status"], "PASS", report)
 
     def test_token_budget_sampler_never_exceeds_padded_budget(self) -> None:
         lengths = [500, 512, 900, 1024, 1800, 2048, 4096]

@@ -11,6 +11,7 @@ from typing import Any
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from dataloaders.collate import Stroke3Collator, TokenSequenceCollator
+from dataloaders.dataset_snapshot import DatasetSnapshot, TOKEN_FORMATS
 from dataloaders.stroke_sequence_dataset import StrokeSequenceDataset
 from dataloaders.transforms import Stroke3Transform, TokenSequenceTransform
 
@@ -30,6 +31,13 @@ def _get(config: Mapping[str, Any], path: str, default: Any = None) -> Any:
             return default
         current = current[key]
     return current
+
+
+def _round_up(value: int, multiple: int | None) -> int:
+    """Round *value* up to the nearest *multiple*."""
+    if not multiple or multiple <= 1:
+        return value
+    return ((value + multiple - 1) // multiple) * multiple
 
 
 class LengthBucketBatchSampler(Sampler[list[int]]):
@@ -56,7 +64,12 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         self.epoch = 0
 
     def __iter__(self) -> Iterator[list[int]]:
-        rng = random.Random(self.seed + self.epoch)
+        batches = self.batches_for_epoch(self.epoch)
+        self.epoch += 1
+        yield from batches
+
+    def batches_for_epoch(self, epoch: int) -> list[list[int]]:
+        rng = random.Random(self.seed + epoch)
         buckets = self._build_buckets()
         batches: list[list[int]] = []
 
@@ -70,8 +83,7 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
 
         if self.shuffle:
             rng.shuffle(batches)
-        self.epoch += 1
-        yield from batches
+        return batches
 
     def __len__(self) -> int:
         total = 0
@@ -121,16 +133,27 @@ class TokenBudgetBatchSampler(Sampler[list[int]]):
         self.drop_last = bool(drop_last)
         self.seed = int(seed)
         self.epoch = 0
+        self._batches = self._build_batches()
 
     def __iter__(self) -> Iterator[list[int]]:
-        batches = self._build_batches(self.seed + self.epoch if self.shuffle else None)
+        batches = self.batches_for_epoch(self.epoch)
         self.epoch += 1
         yield from batches
 
-    def __len__(self) -> int:
-        return len(self._build_batches(None))
+    def batches_for_epoch(self, epoch: int) -> list[list[int]]:
+        if not self.shuffle:
+            return self._batches
+        rng = random.Random(self.seed + epoch)
+        batches = [batch.copy() for batch in self._batches]
+        for batch in batches:
+            rng.shuffle(batch)
+        rng.shuffle(batches)
+        return batches
 
-    def _build_batches(self, shuffle_seed: int | None) -> list[list[int]]:
+    def __len__(self) -> int:
+        return len(self._batches)
+
+    def _build_batches(self) -> list[list[int]]:
         indices = list(range(len(self.lengths)))
         indices.sort(key=lambda index: self.lengths[index])
 
@@ -153,22 +176,30 @@ class TokenBudgetBatchSampler(Sampler[list[int]]):
             batch_max = max(batch_max, length)
         if batch and (not self.drop_last or self.max_batch_size is None or len(batch) == self.max_batch_size):
             batches.append(batch)
-        if shuffle_seed is not None:
-            rng = random.Random(shuffle_seed)
-            for values in batches:
-                rng.shuffle(values)
-            rng.shuffle(batches)
         return batches
 
 
 class SequenceLengthSubset(Dataset):
-    """Read-only dataset view containing complete sequences up to a stage limit."""
+    """Read-only dataset view containing complete sequences up to a stage limit.
 
-    def __init__(self, dataset: Dataset, lengths: Sequence[int], max_length: int) -> None:
+    When *allow_empty* is ``False`` (the default) an empty subset raises
+    ``ValueError`` so the caller learns immediately.  Set *allow_empty* to
+    ``True`` when you want to handle the empty case yourself (e.g. skip a
+    curriculum stage instead of crashing).
+    """
+
+    def __init__(
+        self,
+        dataset: Dataset,
+        lengths: Sequence[int],
+        max_length: int,
+        *,
+        allow_empty: bool = False,
+    ) -> None:
         self.dataset = dataset
         self.indices = [index for index, length in enumerate(lengths) if length <= max_length]
         self._lengths = [int(lengths[index]) for index in self.indices]
-        if not self.indices:
+        if not self.indices and not allow_empty:
             raise ValueError(f"No complete sequences fit curriculum max_length={max_length}")
 
     def __len__(self) -> int:
@@ -196,6 +227,8 @@ class StrokeSequenceDataModule:
         self.project_root = Path(project_root) if project_root is not None else Path.cwd()
         self.seed = int(seed)
 
+        self._dataset_snapshot: DatasetSnapshot | None = None
+
         self.train_dataset: StrokeSequenceDataset | None = None
         self.valid_dataset: StrokeSequenceDataset | None = None
         self.test_dataset: StrokeSequenceDataset | None = None
@@ -206,7 +239,7 @@ class StrokeSequenceDataModule:
 
     @property
     def uses_token_format(self) -> bool:
-        return self.format_type in {"tok_dict", "token", "tokens"}
+        return self.format_type in TOKEN_FORMATS
 
     def setup(self, stage: str | None = None) -> None:
         if stage in {None, "fit"}:
@@ -214,6 +247,15 @@ class StrokeSequenceDataModule:
             self.valid_dataset = self._make_dataset("valid")
         if stage in {None, "test"}:
             self.test_dataset = self._make_dataset("test")
+
+    @property
+    def dataset_snapshot(self) -> DatasetSnapshot:
+        """Pin the active registry across all stages of this data module."""
+        if self._dataset_snapshot is None:
+            root = Path(_get(self.config, "dataset.root"))
+            metadata_file = str(_get(self.config, "dataset.metadata_file", "meta.npz"))
+            self._dataset_snapshot = DatasetSnapshot(self.project_root / root, metadata_file)
+        return self._dataset_snapshot
 
     def train_dataloader(self, max_sequence_length: int | None = None) -> DataLoader:
         if self.train_dataset is None:
@@ -248,10 +290,6 @@ class StrokeSequenceDataModule:
         return self._make_loader(self.test_dataset, split="test")
 
     def _make_dataset(self, split: str) -> StrokeSequenceDataset:
-        root = Path(_get(self.config, "dataset.root"))
-        if not root.is_absolute():
-            root = self.project_root / root
-
         if self.uses_token_format:
             transform = TokenSequenceTransform(
                 split=split,
@@ -285,12 +323,11 @@ class StrokeSequenceDataModule:
             )
 
         return StrokeSequenceDataset(
-            root=root,
+            root=self.dataset_snapshot,
             split=split,
             train_pattern=str(_get(self.config, "dataset.train_pattern", "train_*.npz")),
             valid_file=str(_get(self.config, "dataset.valid_file", "valid.npz")),
             test_file=str(_get(self.config, "dataset.test_file", "test.npz")),
-            metadata_file=str(_get(self.config, "dataset.metadata_file", "meta.npz")),
             format_type=self.format_type,
             transform=transform,
             max_cached_files=int(_get(self.config, "preprocessing.max_cached_files", 2)),
@@ -355,8 +392,19 @@ class StrokeSequenceDataModule:
             or 0
         )
         if max_tokens_per_batch > 0:
+            # Budget lengths include padding alignment only.
+            # For tok-dict data the stored lengths already contain SOS/EOS
+            # (added by prepare_sketchformer_tokens.py and preserved by
+            # TokenSequenceTransform which checks before inserting).
+            # Adding special_token_overhead here would double-count and
+            # make TokenBudgetBatchSampler reject legal sequences.
+            pad_multiple = int(_get(self.config, "sequence.pad_to_multiple_of", 8))
+            budgeted_lengths = [
+                _round_up(length, pad_multiple)
+                for length in dataset.lengths
+            ]
             batch_sampler = TokenBudgetBatchSampler(
-                dataset.lengths,
+                budgeted_lengths,
                 max_tokens=max_tokens_per_batch,
                 max_batch_size=batch_size,
                 shuffle=is_train,
@@ -372,11 +420,14 @@ class StrokeSequenceDataModule:
                 collate_fn=collate_fn,
             )
 
-        if is_train and bool(_get(self.config, "batching.bucket_by_length", False)):
+        if is_train:
+            boundaries = _get(self.config, "batching.bucket_boundaries", [256, 512, 1024, 2048])
+            if not _get(self.config, "batching.bucket_by_length", False):
+                boundaries = ()
             batch_sampler = LengthBucketBatchSampler(
                 dataset.lengths,
                 batch_size=batch_size,
-                boundaries=_get(self.config, "batching.bucket_boundaries", [256, 512, 1024, 2048]),
+                boundaries=boundaries,
                 shuffle=True,
                 drop_last=bool(_get(self.config, "batching.drop_last", False)),
                 seed=self.seed,
@@ -393,8 +444,6 @@ class StrokeSequenceDataModule:
         return DataLoader(
             dataset,
             batch_size=batch_size,
-            shuffle=is_train,
-            drop_last=bool(_get(self.config, "batching.drop_last", False)) if is_train else False,
             num_workers=num_workers,
             pin_memory=bool(_get(self.config, "batching.pin_memory", False)),
             persistent_workers=persistent_workers,

@@ -8,11 +8,13 @@ scripts use a consistent interface for reading and writing pipeline artefacts.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import stat
 import tempfile
+from collections.abc import Generator
 from pathlib import Path
-from typing import Generator
+from typing import Any, BinaryIO
 
 import numpy as np
 
@@ -98,16 +100,92 @@ def load_all_stroke5(
 
 # Token sequences
 
-def save_token_sequence(tokens: np.ndarray, path: Path | str) -> None:
-    """Save a token-index sequence to a compressed .npz file."""
+def save_token_sequence(
+    tokens: np.ndarray,
+    path: Path | str,
+    *,
+    build_id: str | None = None,
+    token_dict_sha256: str | None = None,
+    sample_id: str | None = None,
+    **metadata: Any,
+) -> None:
+    """Save a token-index sequence and optional provenance metadata to a compressed .npz file."""
     path = Path(path)
-    _atomic_savez_compressed(path, tokens=tokens)
+    payload: dict[str, Any] = {"tokens": _validate_tokens(np.asarray(tokens), path)}
+    if build_id is not None:
+        payload["build_id"] = np.asarray(str(build_id))
+    if token_dict_sha256 is not None:
+        payload["token_dict_sha256"] = np.asarray(str(token_dict_sha256))
+    if sample_id is not None:
+        payload["sample_id"] = np.asarray(str(sample_id))
+    for key, value in metadata.items():
+        if value is not None:
+            array = np.asarray(value)
+            if array.dtype.hasobject:
+                raise ValueError(f"Token metadata '{key}' cannot contain Python objects: {path}")
+            payload[key] = array
+    _atomic_savez_compressed(path, **payload)
 
 
 def load_token_sequence(path: Path | str) -> np.ndarray:
     """Load a token-index sequence saved with :func:`save_token_sequence`."""
-    with np.load(str(path)) as data:
-        return np.array(data["tokens"], copy=True)
+    with _load_token_archive(path, path) as data:
+        return _validate_tokens(data[_token_key(data, path)], path)
+
+
+def _load_token_archive(source: Path | str | BinaryIO, path: Path | str) -> Any:
+    archive = np.load(source, allow_pickle=False)
+    if isinstance(archive, np.ndarray):
+        raise ValueError(f"Expected an .npz token archive: {path}")
+    return archive
+
+
+def _token_key(archive: Any, path: Path | str) -> str:
+    if "tokens" in archive.files:
+        return "tokens"
+    if len(archive.files) == 1:
+        return archive.files[0]
+    raise ValueError(f"Token archive has no tokens array: {path}")
+
+
+def _validate_tokens(tokens: np.ndarray, path: Path | str) -> np.ndarray:
+    if tokens.ndim != 1:
+        raise ValueError(f"Token sequence must be one-dimensional: {path}")
+    if tokens.dtype.kind not in "iu":
+        raise ValueError(f"Token sequence must contain integer IDs: {path}")
+    return tokens
+
+
+def load_token_sequence_with_metadata(
+    path: Path | str, *, expected_sha256: str | None = None,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Verify an optional archive digest before reading its tokens and metadata."""
+    with open(path, "rb") as handle:
+        if expected_sha256 is not None:
+            digest = hashlib.sha256()
+            while block := handle.read(64 * 1024):
+                digest.update(block)
+            actual_sha256 = digest.hexdigest()
+            if actual_sha256 != expected_sha256:
+                raise ValueError(
+                    f"SHA-256 hash mismatch for token file {path}: "
+                    f"expected {expected_sha256}, got {actual_sha256}"
+                )
+            handle.seek(0)
+        with _load_token_archive(handle, path) as data:
+            token_key = _token_key(data, path)
+            tokens = _validate_tokens(data[token_key], path)
+            meta: dict[str, Any] = {}
+            for key in data.files:
+                if key == token_key:
+                    continue
+                value = data[key]
+                if key in {"build_id", "token_dict_sha256", "sample_id"} and (
+                    value.ndim != 0 or value.dtype.kind != "U" or not value.item()
+                ):
+                    raise ValueError(f"Token metadata '{key}' must be a nonempty string: {path}")
+                meta[key] = value.item() if value.ndim == 0 else value
+            return tokens, meta
 
 
 # Codebook

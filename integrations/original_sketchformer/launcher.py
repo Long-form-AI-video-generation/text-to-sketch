@@ -10,6 +10,7 @@ import argparse
 import os
 import shlex
 import subprocess
+import zipfile
 from pathlib import Path
 
 
@@ -18,7 +19,7 @@ DEFAULT_IMAGE = "sketchformer-tf2-cpu"
 DEFAULT_DOCKERFILE = "integrations/original_sketchformer/docker/Dockerfile.cpu"
 DEFAULT_GPU_IMAGE = "sketchformer-tf2-gpu"
 DEFAULT_GPU_DOCKERFILE = "integrations/original_sketchformer/docker/Dockerfile.gpu"
-DEFAULT_DATASET = "data/processed/sketchformer-ready-data/stroke3"
+DEFAULT_DATASET = "data/processed/sketchformer-ready-data/stroke3-legacy"
 DEFAULT_SOURCE_STROKE5 = "data/processed/stroke5"
 DEFAULT_PRETRAINED_OUTPUT = "weights/pretrained"
 DEFAULT_FINETUNE_OUTPUT = "weights/finetuned"
@@ -50,6 +51,29 @@ def container_path(path: str) -> str:
             "{}".format(path)
         ) from exc
     return "/workspace/{}".format(relative.as_posix())
+
+
+def _legacy_dataset_path(path: str) -> Path:
+    host_path = project_path(path.removeprefix("/workspace/")).resolve()
+    meta_path = host_path / "meta.npz"
+    native = (
+        (host_path / "versions").is_dir()
+        or host_path.parent.name == "versions"
+        or (host_path.is_file() and host_path.suffix == ".npz")
+        or any(host_path.glob("train_[0-9]*_*.npz"))
+    )
+    if not native and meta_path.is_file():
+        with zipfile.ZipFile(meta_path) as metadata:
+            native = not {
+                "is_published.npy", "build_id.npy", "preparation_id.npy",
+                "train_chunks.npy", "valid_chunks.npy", "test_chunks.npy",
+            }.isdisjoint(metadata.namelist())
+    if native:
+        raise ValueError(
+            f"Original Sketchformer cannot use the native dataset at {host_path}; "
+            f"run prepare-data to create a separate legacy dataset (default: {DEFAULT_DATASET})."
+        )
+    return host_path
 
 
 def docker_base(args: argparse.Namespace) -> list[str]:
@@ -119,8 +143,9 @@ def build_image(args: argparse.Namespace) -> int:
 
 
 def prepare_data(args: argparse.Namespace) -> int:
+    target_path = _legacy_dataset_path(args.target_dir)
     if not args.dry_run:
-        project_path(args.target_dir).mkdir(parents=True, exist_ok=True)
+        target_path.mkdir(parents=True, exist_ok=True)
     command = docker_run(args, "/workspace") + [
         "python",
         "scripts/prepare_data/prepare_sketchformer_legacy.py",
@@ -147,6 +172,7 @@ def prepare_data(args: argparse.Namespace) -> int:
 
 
 def evaluate_reconstruction(args: argparse.Namespace) -> int:
+    _legacy_dataset_path(args.dataset)
     command = docker_run(args, "/workspace/sketchformer") + [
         "python",
         "evaluate-metrics.py",
@@ -169,6 +195,7 @@ def evaluate_reconstruction(args: argparse.Namespace) -> int:
 
 
 def finetune_continuous(args: argparse.Namespace) -> int:
+    _legacy_dataset_path(args.dataset)
     if not args.dry_run:
         project_path(args.output_dir).mkdir(parents=True, exist_ok=True)
     maybe_warn_sequence_checkpoint_mismatch(args)

@@ -1,12 +1,12 @@
 """
 Filter sketch images by original image point count.
 
-By default this creates a clean copy of sketches whose original foreground pixel
-count is at or below the configured --max-points threshold. This happens before
-any vectorization/RDP simplification:
+By default this copies sketches whose original foreground pixel count is at or
+below --max-points into a *new* output directory. Choose a different --output-dir
+and --report-path for every run; existing output is never merged or replaced.
+This happens before any vectorization/RDP simplification:
 
-    .venv/bin/python scripts/prepare_data/filter_sketches_by_points.py
-
+    .venv/bin/python scripts/prepare_data/filter_sketches_by_points.py --output-dir data/processed/builds/RUN/sketches_filtered --report-path data/processed/builds/RUN/filter_report.csv
 Use --action move-rejected if you want to clean data/processed/sketches in
 place by moving high-point sketches out of it.
 """
@@ -19,6 +19,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 try:
     from tqdm import tqdm
@@ -72,8 +73,9 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=DEFAULT_OUTPUT_DIR,
         help=(
-            "Destination for kept sketches when --action copy-kept is used "
-            f"(default: {DEFAULT_OUTPUT_DIR})."
+            "Destination for kept sketches when --action copy-kept is used; "
+            "must not already exist (use a unique path for each run; "
+            f"default: {DEFAULT_OUTPUT_DIR})."
         ),
     )
     parser.add_argument(
@@ -82,14 +84,15 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_REJECTED_DIR,
         help=(
             "Destination for rejected sketches when --action move-rejected is "
-            f"used (default: {DEFAULT_REJECTED_DIR})."
+            "used; must not already exist "
+            f"(default: {DEFAULT_REJECTED_DIR})."
         ),
     )
     parser.add_argument(
         "--report-path",
         type=Path,
         default=DEFAULT_REPORT_PATH,
-        help=f"CSV report path (default: {DEFAULT_REPORT_PATH}).",
+        help=f"New CSV report path; must not already exist (default: {DEFAULT_REPORT_PATH}).",
     )
     parser.add_argument(
         "--max-points",
@@ -224,47 +227,82 @@ def move_rejected(src: Path, dst: Path) -> None:
     shutil.move(str(src), str(dst))
 
 
-def write_report(report_path: Path, results: list[FilterResult]) -> None:
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    with report_path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=[
-                "path",
-                "relative_path",
-                "point_count",
-                "raw_point_count",
-                "simplified_point_count",
-                "kept",
-                "action",
-                "error",
-            ],
+def _write_report(handle: TextIO, results: list[FilterResult]) -> None:
+    writer = csv.DictWriter(
+        handle,
+        fieldnames=[
+            "path",
+            "relative_path",
+            "point_count",
+            "raw_point_count",
+            "simplified_point_count",
+            "kept",
+            "action",
+            "error",
+        ],
+    )
+    writer.writeheader()
+    for result in results:
+        writer.writerow(
+            {
+                "path": str(result.path),
+                "relative_path": str(result.relative_path),
+                "point_count": result.point_count,
+                "raw_point_count": result.raw_point_count,
+                "simplified_point_count": result.simplified_point_count,
+                "kept": result.kept,
+                "action": result.action,
+                "error": result.error,
+            }
         )
-        writer.writeheader()
-        for result in results:
-            writer.writerow(
-                {
-                    "path": str(result.path),
-                    "relative_path": str(result.relative_path),
-                    "point_count": result.point_count,
-                    "raw_point_count": result.raw_point_count,
-                    "simplified_point_count": result.simplified_point_count,
-                    "kept": result.kept,
-                    "action": result.action,
-                    "error": result.error,
-                }
-            )
 
 
 def filter_sketches(args: argparse.Namespace) -> list[FilterResult]:
     input_dir = args.input_dir.resolve()
-    output_dir = args.output_dir.resolve()
-    rejected_dir = args.rejected_dir.resolve()
+    report_path = args.report_path
+    if report_path.exists() or report_path.is_symlink():
+        raise FileExistsError(f"Filter report already exists: {report_path}. Choose a new --report-path.")
+    report_location = report_path.resolve()
+    destination = (
+        args.output_dir if args.action == "copy-kept"
+        else args.rejected_dir if args.action == "move-rejected"
+        else None
+    )
 
     sketches = collect_sketches(input_dir)
     if args.limit is not None:
         sketches = sketches[: args.limit]
 
+    if destination is not None:
+        destination_location = destination.resolve()
+        if (
+            destination_location.is_relative_to(input_dir)
+            or input_dir.is_relative_to(destination_location)
+        ):
+            raise ValueError("Filter destination must not overlap the input directory")
+        if destination_location.is_relative_to(report_location):
+            raise ValueError("Filter report path cannot be the output directory or its parent")
+        if report_location.is_relative_to(destination_location):
+            report_relative = report_location.relative_to(destination_location)
+            for path in sketches:
+                sample_relative = path.relative_to(input_dir)
+                if (
+                    sample_relative.is_relative_to(report_relative)
+                    or report_relative.is_relative_to(sample_relative)
+                ):
+                    raise ValueError("Filter report path must not overlap a sketch output path")
+        destination.mkdir(parents=True, exist_ok=False)
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    with report_path.open("x", newline="", encoding="utf-8") as handle:
+        results = _filter_samples(args, input_dir, sketches)
+        _write_report(handle, results)
+    return results
+
+
+def _filter_samples(
+    args: argparse.Namespace, input_dir: Path, sketches: list[Path]
+) -> list[FilterResult]:
     results: list[FilterResult] = []
     for path in tqdm(sketches, desc="Filtering sketches", unit="sketch"):
         relative_path = path.relative_to(input_dir)
@@ -280,10 +318,10 @@ def filter_sketches(args: argparse.Namespace) -> list[FilterResult]:
             action = "kept" if kept else "rejected"
 
             if args.action == "copy-kept" and kept:
-                copy_kept(path, output_dir / relative_path)
+                copy_kept(path, args.output_dir / relative_path)
                 action = "copied"
             elif args.action == "move-rejected" and not kept:
-                move_rejected(path, rejected_dir / relative_path)
+                move_rejected(path, args.rejected_dir / relative_path)
                 action = "moved"
             elif args.action == "delete-rejected" and not kept:
                 path.unlink()
@@ -360,7 +398,6 @@ def main() -> None:
         sys.exit(1)
 
     results = filter_sketches(args)
-    write_report(args.report_path, results)
     print_summary(args, results)
 
 

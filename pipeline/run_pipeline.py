@@ -43,13 +43,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sketches-dir",
         type=Path,
         default=DEFAULT_FILTERED_SKETCHES_DIR,
-        help=f"Filtered sketch image directory (default: {DEFAULT_FILTERED_SKETCHES_DIR}).",
+        help=f"Directory of filtered PNG sketches (default: {DEFAULT_FILTERED_SKETCHES_DIR}).",
     )
     parser.add_argument(
         "--stroke5-dir",
         type=Path,
         default=DEFAULT_STROKE5_DIR,
-        help=f"Output directory for stroke5 .npz files (default: {DEFAULT_STROKE5_DIR}).",
+        help=(
+            "New stroke5 output directory (must not exist). Its sibling tokens/ "
+            "and preprocessing_manifest.jsonl must also be unused; choose a "
+            f"unique build path each run (default: {DEFAULT_STROKE5_DIR})."
+        ),
     )
     parser.add_argument(
         "--sketch-token-dir",
@@ -120,7 +124,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--manifest",
         type=Path,
         default=None,
-        help="JSONL audit manifest path.",
+        help="New JSONL audit manifest path; must not already exist.",
     )
     parser.add_argument(
         "--fail-on-overlength",
@@ -134,6 +138,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Number of centerline sketches to process concurrently. "
             "Use 1 for the existing serial behavior (default: 1)."
+        ),
+    )
+    parser.add_argument(
+        "--build-id",
+        default=None,
+        help=(
+            "Unique build identifier recorded in the manifest and token archives. "
+            "Start with an ASCII letter or digit; use only letters, digits, _, . and -."
         ),
     )
     parser.add_argument(
@@ -179,35 +191,41 @@ def _prompt_ordering() -> str:
 
 
 def main(argv: list[str] | None = None) -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(errors="replace")
+        except Exception:
+            pass
+
     args = parse_args(argv)
 
     sketches_dir = args.sketches_dir
     stroke5_dir = args.stroke5_dir
     sketch_token_dir = args.sketch_token_dir
 
-    available = list(sketches_dir.rglob("*.png"))
+    available = sum(1 for path in sketches_dir.rglob("*.png") if path.is_file())
 
     print(_BANNER)
-    print(f"\n  Available sketches : {len(available)}")
+    print(f"\n  Available PNG sketches : {available}")
 
     if not available:
         print(f"\n[error] No sketches found in {sketches_dir}")
-        print("        Run 'python scripts/prepare_data/filter_sketches_by_points.py' first.")
+        print("        Run 'tts-filter-sketches' first.")
         sys.exit(1)
 
-    default_n = min(50, len(available))
+    default_n = min(50, available)
     if args.n_sketches is None:
         n = _prompt_int(
             f"\nHow many sketches to process? [default: {default_n}]: ",
             default=default_n,
             lo=1,
-            hi=len(available),
+            hi=available,
         )
     else:
         if args.n_sketches < 1:
             print("\n[error] --n-sketches must be at least 1.")
             sys.exit(1)
-        n = min(args.n_sketches, len(available))
+        n = min(args.n_sketches, available)
 
     if args.num_workers < 1:
         print("\n[error] --num-workers must be at least 1.")
@@ -238,6 +256,7 @@ def main(argv: list[str] | None = None) -> None:
         fail_on_overlength=args.fail_on_overlength,
         extractor_name=args.extractor_name,
         num_workers=args.num_workers,
+        build_id=args.build_id,
     )
 
     print(f"\n{'═' * 58}")

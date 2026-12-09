@@ -1,190 +1,277 @@
-"""Verify that the 4096-position extension preserves 200-token outputs."""
+"""Compare archived exports or verify parity by freshly running both models."""
 
 from __future__ import annotations
 
 import argparse
-import copy
+import hashlib
 import json
-import sys
 from pathlib import Path
-
-
-def _add_project_to_path() -> Path:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "pyproject.toml").exists() and (parent / "configs").exists():
-            sys.path.insert(0, str(parent))
-            return parent
-    raise RuntimeError("Could not find project root")
-
-
-PROJECT_ROOT = _add_project_to_path()
+from tempfile import TemporaryDirectory
 
 import numpy as np
-import torch
-import torch.nn.functional as F
 
-from builders import build_model
-from dataloaders.masks import build_sequence_masks
-from scripts.sketchformer.config import compose_training_config, resolve_device
-from scripts.sketchformer.train import _load_state_dict_file
-
-
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/train.yaml")
-    parser.add_argument("--experiment", default="anime_tok_dict_long")
-    parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--reference-npz", default=None)
-    parser.add_argument("--sequence-length", type=int, default=200)
-    parser.add_argument("--samples", type=int, default=2)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--device", default="cpu")
-    parser.add_argument("--min-cosine", type=float, default=0.999)
-    parser.add_argument("--min-argmax-agreement", type=float, default=0.99)
-    return parser.parse_args()
+from evals.conversion_fidelity import compute_parity_metrics, validate_thresholds
+from models.sketchformer.pretrained import fingerprint_tensorflow_checkpoint
+from scripts.sketchformer.config import compose_training_config
+from scripts.sketchformer.parity_inputs import (
+    LAYOUT,
+    LAYOUT_JSON,
+    WIDTH,
+    export_identity,
+    file_sha256,
+    validate_input,
+    write_logits,
+)
+from scripts.sketchformer.tf_reference_export import (
+    add_dataset_arguments,
+    add_reference_arguments,
+    export_reference,
+)
+from scripts.sketchformer.tf_runtime import runtime_command
 
 
-def parity_metrics(
-    candidate_logits: torch.Tensor,
-    reference_logits: torch.Tensor,
-) -> tuple[float, float]:
-    """Return flattened logit cosine similarity and token argmax agreement."""
-
-    if candidate_logits.shape != reference_logits.shape:
+def _candidate_model(config: str, experiment: str) -> tuple[dict, str]:
+    model = compose_training_config(config, experiment=experiment)["model"]
+    architecture = model["architecture"]
+    if (
+        model["input"]["type"] != "tok_dict"
+        or int(model["input"]["max_seq_len"]) < WIDTH
+        or architecture.get("latent_expander_base_length") != WIDTH
+        or architecture.get("tf_short_sequence_compatibility") is not True
+    ):
         raise ValueError(
-            f"Logit shapes differ: {tuple(candidate_logits.shape)} != "
-            f"{tuple(reference_logits.shape)}"
+            "Candidate requires a 200-position tok-dict memory base and "
+            "architecture.tf_short_sequence_compatibility: true"
         )
-    candidate = candidate_logits.detach().float().reshape(1, -1)
-    reference = reference_logits.detach().float().reshape(1, -1)
-    cosine = float(F.cosine_similarity(candidate, reference).item())
-    agreement = float(
-        (candidate_logits.argmax(dim=-1) == reference_logits.argmax(dim=-1))
-        .float()
-        .mean()
-        .item()
-    )
-    return cosine, agreement
+    layout = model["input"]["token_dictionary"]
+    if any(layout.get(key) != value for key, value in LAYOUT.items()):
+        raise ValueError("Candidate token dictionary layout differs from original")
+    return model, hashlib.sha256(json.dumps(model, sort_keys=True).encode()).hexdigest()
 
 
-def _random_tokens(
-    model_config: dict,
+def _checkpoint_identity(checkpoint: Path, inputs: dict, source_sha: str) -> str:
+    from safetensors import safe_open
+
+    with safe_open(str(checkpoint), framework="pt", device="cpu") as source:
+        metadata = source.metadata() or {}
+    expected = {
+        "codebook_sha256": inputs["metadata"]["codebook_sha256"],
+        "original_token_dict_sha256": inputs["metadata"]["original_dictionary_sha256"],
+        "source_tf_checkpoint_sha256": source_sha,
+        "token_layout_json": LAYOUT_JSON,
+    }
+    wrong = [key for key, value in expected.items() if metadata.get(key) != value]
+    if wrong:
+        raise ValueError(f"Converted checkpoint lacks matching origin identity: {', '.join(wrong)}")
+    return file_sha256(checkpoint)
+
+
+def export_converted(
+    input_path: Path,
+    checkpoint: Path,
+    original_checkpoint: Path,
+    original_dictionary: Path,
+    codebook: Path,
+    output_path: Path,
     *,
-    samples: int,
-    sequence_length: int,
-    seed: int,
-) -> torch.Tensor:
-    token_config = model_config["input"]["token_dictionary"]
-    generator = torch.Generator().manual_seed(seed)
-    tokens = torch.randint(
-        int(token_config["motion_token_offset"]),
-        int(token_config["motion_token_offset"]) + int(token_config["codebook_size"]),
-        (samples, sequence_length),
-        generator=generator,
+    data_root: Path,
+    config: str = "configs/train.yaml",
+    experiment: str = "anime_tok_dict_long",
+) -> None:
+    import torch
+    from safetensors.torch import load_file
+
+    from builders import build_model
+    from dataloaders.masks import build_sequence_masks
+
+    input_sha = file_sha256(input_path)
+    inputs = validate_input(
+        input_path, data_root=data_root, original_dictionary=original_dictionary, codebook=codebook,
     )
-    tokens[:, 0] = int(token_config["sos_token_id"])
-    tokens[:, -1] = int(token_config["eos_token_id"])
-    return tokens
-
-
-def _reference_model_config(model_config: dict, sequence_length: int) -> dict:
-    reference = copy.deepcopy(model_config)
-    reference["input"]["max_seq_len"] = sequence_length
-    reference["architecture"]["latent_expander_base_length"] = sequence_length
-    reference["embedding"]["positional_encoding"]["max_length"] = sequence_length
-    return reference
-
-
-def _token_logits(model, tokens: torch.Tensor) -> torch.Tensor:
+    source_sha = fingerprint_tensorflow_checkpoint(original_checkpoint)
+    checkpoint_sha = _checkpoint_identity(checkpoint, inputs, source_sha)
+    model_config, model_config_sha = _candidate_model(config, experiment)
+    state = load_file(checkpoint, device="cpu")
+    invalid = [key for key, value in state.items()
+               if value.is_floating_point() and not torch.isfinite(value).all()]
+    if invalid:
+        raise ValueError(f"Converted checkpoint has non-finite weights: {', '.join(invalid)}")
+    model = build_model(model_config)
+    model.load_state_dict(state, strict=True)
+    model.eval()
+    tokens = torch.from_numpy(inputs["tokens"])
     batch = {
         "tokens": tokens,
-        "targets": tokens.clone(),
+        "targets": tokens,
         **build_sequence_masks(
-            [tokens.shape[1]] * tokens.shape[0],
-            max_length=tokens.shape[1],
-            device=tokens.device,
+            inputs["lengths"].tolist(), max_length=WIDTH, device=tokens.device,
         ),
     }
-    output = model(batch)
-    if output.reconstruction is None or output.reconstruction.token_logits is None:
-        raise AssertionError("tok-dict model did not return token logits")
-    return output.reconstruction.token_logits
+    with torch.no_grad():
+        prediction = model(batch).reconstruction.token_logits
+    logits = prediction.cpu().float().numpy()
+    write_logits(output_path, logits, inputs, {
+        **export_identity(input_sha, inputs, source_sha),
+        "framework": "pytorch_converted",
+        "converted_checkpoint_sha256": checkpoint_sha,
+        "candidate_model_config_sha256": model_config_sha,
+    })
+
+
+def _read_logits(path: Path, inputs: dict, expected: dict) -> np.ndarray:
+    with np.load(path, allow_pickle=False) as archive:
+        required = {"logits", "tokens", "lengths", "sample_ids", "metadata"}
+        if not required.issubset(archive.files):
+            raise ValueError(f"Missing export fields in {path}: {sorted(required - set(archive.files))}")
+        metadata = json.loads(str(archive["metadata"].item()))
+        if not isinstance(metadata, dict) or any(metadata.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"Export identity mismatch for {path}")
+        for key in ("tokens", "lengths", "sample_ids"):
+            actual = archive[key]
+            if actual.dtype != inputs[key].dtype or not np.array_equal(actual, inputs[key]):
+                raise ValueError(f"Export {path} changed input {key}")
+        logits = archive["logits"]
+    shape = (len(inputs["lengths"]), WIDTH - 1, LAYOUT["vocab_size"])
+    if logits.shape != shape or logits.dtype != np.float32:
+        raise ValueError(f"Export {path} requires float32 logits {shape}")
+    return logits
+
+
+def compare_exports(
+    candidate_path: Path,
+    reference_path: Path,
+    input_path: Path,
+    *,
+    candidate_checkpoint: Path,
+    original_checkpoint: Path,
+    original_config: Path,
+    original_dictionary: Path,
+    codebook: Path,
+    data_root: Path,
+    config: str = "configs/train.yaml",
+    experiment: str = "anime_tok_dict_long",
+    min_cosine: float = 0.999,
+    min_agreement: float = 0.99,
+    max_abs_diff: float = 0.01,
+) -> dict:
+    """Check archive identities and metrics, without trusting claimed framework provenance."""
+    validate_thresholds(min_cosine, min_agreement, max_abs_diff)
+    input_sha = file_sha256(input_path)
+    inputs = validate_input(
+        input_path, data_root=data_root, original_dictionary=original_dictionary, codebook=codebook,
+    )
+    source_sha = fingerprint_tensorflow_checkpoint(original_checkpoint)
+    checkpoint_sha = _checkpoint_identity(candidate_checkpoint, inputs, source_sha)
+    _, model_config_sha = _candidate_model(config, experiment)
+    identity = export_identity(input_sha, inputs, source_sha)
+    original_config_sha = file_sha256(original_config)
+    reference = _read_logits(reference_path, inputs, {
+        **identity, "framework": "tensorflow_original",
+        "original_config_sha256": original_config_sha,
+    })
+    candidate = _read_logits(candidate_path, inputs, {
+        **identity, "framework": "pytorch_converted",
+        "converted_checkpoint_sha256": checkpoint_sha,
+        "candidate_model_config_sha256": model_config_sha,
+    })
+    result = compute_parity_metrics(
+        candidate, reference, min_cosine=min_cosine, min_agreement=min_agreement,
+        max_abs_diff=max_abs_diff, require_all_predictions_match=True,
+        lengths=inputs["lengths"] - 1,
+    )
+    return {
+        **result, **identity,
+        "numeric_status": result["status"],
+        "status": "UNVERIFIED",
+        "verification": "unverified_archived_logits",
+        "dataset_build_id": inputs["metadata"]["dataset_build_id"],
+        "dataset_split": inputs["metadata"]["dataset_split"],
+        "dataset_metadata_sha256": inputs["metadata"]["dataset_metadata_sha256"],
+        "source_rows": inputs["metadata"]["source_rows"],
+        "sample_ids": inputs["sample_ids"].tolist(),
+        "reference_sha256": file_sha256(reference_path),
+        "candidate_sha256": file_sha256(candidate_path),
+        "original_config_sha256": original_config_sha,
+        "converted_checkpoint_sha256": checkpoint_sha,
+        "candidate_model_config_sha256": model_config_sha,
+    }
+
+
+def _compare_command(args: argparse.Namespace, candidate: Path, reference: Path) -> dict:
+    return compare_exports(
+        candidate, reference, args.input, candidate_checkpoint=args.checkpoint,
+        original_checkpoint=args.original_checkpoint, original_config=args.original_config,
+        original_dictionary=args.original_dictionary, codebook=args.codebook, data_root=args.data_root,
+        config=args.config, experiment=args.experiment, min_cosine=args.min_cosine,
+        min_agreement=args.min_agreement, max_abs_diff=args.max_abs_diff,
+    )
+
+
+def _export_candidate(args: argparse.Namespace, output: Path) -> None:
+    export_converted(
+        args.input, args.checkpoint, args.original_checkpoint,
+        args.original_dictionary, args.codebook, output,
+        data_root=args.data_root, config=args.config, experiment=args.experiment,
+    )
+
+
+def _verify_command(args: argparse.Namespace) -> dict:
+    validate_thresholds(args.min_cosine, args.min_agreement, args.max_abs_diff)
+    with TemporaryDirectory(prefix="sketchformer-parity-") as directory:
+        candidate, reference = Path(directory) / "candidate.npz", Path(directory) / "reference.npz"
+        _export_candidate(args, candidate)
+        export_reference(
+            args.input, args.original_checkpoint, args.original_config,
+            args.original_dictionary, args.codebook, reference,
+            data_root=args.data_root, original_root=args.original_root, runtime=runtime_command(args),
+        )
+        report = _compare_command(args, candidate, reference)
+    report["status"] = report["numeric_status"]
+    report["verification"] = "fresh_original_tensorflow_vs_converted_pytorch"
+    return report
 
 
 def main() -> int:
-    args = parse_args()
-    if args.sequence_length != 200:
-        raise ValueError("Checkpoint parity must be measured at the released length 200")
-    if args.samples <= 0:
-        raise ValueError("--samples must be positive")
-
-    config = compose_training_config(args.config, experiment=args.experiment)
-    model_config = config["model"]
-    base_length = int(model_config["architecture"]["latent_expander_base_length"])
-    if base_length != args.sequence_length:
-        raise ValueError(
-            f"Configured latent expander base length is {base_length}, expected 200"
-        )
-    device = resolve_device(args.device)
-    checkpoint_path = Path(args.checkpoint)
-    if not checkpoint_path.is_absolute():
-        checkpoint_path = PROJECT_ROOT / checkpoint_path
-    state = _load_state_dict_file(checkpoint_path)
-
-    candidate_model = build_model(model_config)
-    candidate_model.load_state_dict(state, strict=True)
-    candidate_model = candidate_model.to(device).eval()
-
-    if args.reference_npz:
-        reference_path = Path(args.reference_npz)
-        if not reference_path.is_absolute():
-            reference_path = PROJECT_ROOT / reference_path
-        payload = np.load(reference_path)
-        tokens = torch.as_tensor(payload["tokens"], dtype=torch.long)
-        reference_logits = torch.as_tensor(payload["logits"], dtype=torch.float32)
-        reference_kind = "external_npz"
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("export-torch", "Run the converted PyTorch checkpoint"),
+        ("compare", "Validate and score archived logits without verifying their producer"),
+        ("verify", "Run both models on fresh shared inputs and gate measured parity"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        add_dataset_arguments(command)
+        command.add_argument("--input", type=Path, required=True)
+        command.add_argument("--checkpoint", type=Path, required=True)
+        command.add_argument("--original-checkpoint", type=Path, required=True)
+        command.add_argument("--config", default="configs/train.yaml")
+        command.add_argument("--experiment", default="anime_tok_dict_long")
+    commands.choices["export-torch"].add_argument("--output", type=Path, required=True)
+    compare = commands.choices["compare"]
+    compare.add_argument("--reference", type=Path, required=True)
+    compare.add_argument("--candidate", type=Path, required=True)
+    verify = commands.choices["verify"]
+    add_reference_arguments(verify)
+    for command in (compare, verify):
+        command.add_argument("--original-config", type=Path, required=True)
+        command.add_argument("--output-dir", type=Path)
+        command.add_argument("--min-cosine", type=float, default=0.999)
+        command.add_argument("--min-agreement", type=float, default=0.99)
+        command.add_argument("--max-abs-diff", type=float, default=0.01)
+    args = parser.parse_args()
+    if args.command == "export-torch":
+        _export_candidate(args, args.output)
+        return 0
+    if args.command == "verify":
+        report = _verify_command(args)
     else:
-        tokens = _random_tokens(
-            model_config,
-            samples=args.samples,
-            sequence_length=args.sequence_length,
-            seed=args.seed,
-        )
-        reference_model = build_model(
-            _reference_model_config(model_config, args.sequence_length)
-        )
-        reference_state = {
-            key: value for key, value in state.items() if key in reference_model.state_dict()
-        }
-        reference_model.load_state_dict(reference_state, strict=True)
-        reference_model = reference_model.to(device).eval()
-        with torch.no_grad():
-            reference_logits = _token_logits(reference_model, tokens.to(device)).cpu()
-        reference_kind = "native_exact_200"
-
-    if tokens.ndim != 2 or tokens.shape[1] != args.sequence_length:
-        raise ValueError(
-            f"Reference tokens must have shape (batch, 200), got {tuple(tokens.shape)}"
-        )
-    with torch.no_grad():
-        candidate_logits = _token_logits(candidate_model, tokens.to(device)).cpu()
-    cosine, agreement = parity_metrics(candidate_logits, reference_logits.cpu())
-    passed = cosine >= args.min_cosine and agreement >= args.min_argmax_agreement
-    report = {
-        "checkpoint": str(checkpoint_path),
-        "reference": reference_kind,
-        "sequence_length": args.sequence_length,
-        "samples": int(tokens.shape[0]),
-        "logit_cosine_similarity": cosine,
-        "argmax_agreement": agreement,
-        "min_cosine": args.min_cosine,
-        "min_argmax_agreement": args.min_argmax_agreement,
-        "status": "pass" if passed else "fail",
-    }
-    print(json.dumps(report, indent=2, sort_keys=True))
-    if not passed:
-        raise SystemExit("200-token checkpoint parity gate failed")
-    return 0
+        report = _compare_command(args, args.candidate, args.reference)
+    rendered = json.dumps(report, indent=2, sort_keys=True, allow_nan=False)
+    if args.output_dir is not None:
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "conversion_fidelity_report.json").write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0 if report["numeric_status"] == "PASS" else 1
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from dataloaders import (
     make_sdpa_self_attention_mask,
     valid_to_padding_mask,
 )
+from tests.dataset_fixture import write_token_build
 
 
 def _stroke(length: int) -> np.ndarray:
@@ -31,12 +32,6 @@ def _write_chunk(path: Path, lengths: list[int]) -> None:
     sketches = np.asarray([_stroke(length) for length in lengths], dtype=object)
     labels = np.zeros(len(lengths), dtype=np.int32)
     np.savez_compressed(path, x=sketches, y=labels)
-
-
-def _write_token_chunk(path: Path, sequences: list[list[int]]) -> None:
-    tokens = np.asarray([np.asarray(seq, dtype=np.int64) for seq in sequences], dtype=object)
-    labels = np.zeros(len(sequences), dtype=np.int32)
-    np.savez_compressed(path, x=tokens, y=labels)
 
 
 class CollateAndMaskTest(unittest.TestCase):
@@ -221,9 +216,12 @@ class CollateAndMaskTest(unittest.TestCase):
     def test_datamodule_returns_tok_dict_batches(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write_token_chunk(root / "train_000.npz", [[6, 1, 7], [6, 2, 5, 7]])
-            _write_token_chunk(root / "valid.npz", [[6, 3, 7]])
-            _write_token_chunk(root / "test.npz", [[6, 1, 7]])
+            write_token_build(
+                root, "collator",
+                train=[("a", [6, 1, 7]), ("b", [6, 2, 5, 7])],
+                valid=[("c", [6, 3, 7])],
+                test=[("d", [6, 1, 7])],
+            )
 
             config = {
                 "dataset": {"root": str(root), "metadata_file": "meta.npz"},

@@ -8,7 +8,7 @@ run:
 
 pretrained:
   use_converted_sketchformer_weights: true
-  path: weights/pretrained/sketchformer_tok_dict_4096_init.safetensors
+  path: weights/pretrained/sketchformer_tok_dict_4096_identity.safetensors
   strict: true
 
 overrides:
@@ -32,6 +32,7 @@ overrides:
       max_seq_len: 4096
     architecture:
       latent_expander_base_length: 200
+      tf_short_sequence_compatibility: true
       gradient_checkpointing: true
     embedding:
       positional_encoding:
