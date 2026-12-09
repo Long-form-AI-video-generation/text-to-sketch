@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import Any, Mapping, Sequence
+from itertools import islice
+from typing import Any, Mapping
 
 import torch
+from torch.utils.data import DataLoader
+
+from scripts.sketchformer.config import batch_limit
 
 
 @dataclass(frozen=True)
@@ -105,30 +108,62 @@ def resume_epoch_for_stage(
     return min(stages[stage_index].epochs, max(0, int(completed_epochs) - before))
 
 
-def compute_stage_updates(
-    num_examples: int,
-    epochs: int,
-    batch_size: int,
-    accumulate: int,
-    *,
-    target_tokens: int = 0,
-    fitting_lengths: Sequence[int] = (),
-) -> int:
-    """Compute the number of optimizer updates a curriculum stage can produce.
+@dataclass
+class UpdateGroup:
+    """Close a group at its budget threshold or at the last batch of an epoch."""
 
-    When *target_tokens* > 0 (token-budget accumulation), updates are derived
-    from the total token count divided by the target budget.  Otherwise,
-    batch-count-based accumulation is used.
-    """
-    if num_examples <= 0:
-        return 0
-    if target_tokens > 0 and fitting_lengths:
-        total_tokens = sum(int(length) for length in fitting_lengths)
-        updates_per_epoch = max(1, math.ceil(total_tokens / target_tokens))
-        return updates_per_epoch * epochs
-    batches_per_epoch = max(1, math.ceil(num_examples / max(1, batch_size)))
-    updates_per_epoch = max(1, math.ceil(batches_per_epoch / max(1, accumulate)))
-    return updates_per_epoch * epochs
+    target: int
+    units: int = 0
+
+    def add(self, units: int, *, is_last: bool) -> int:
+        self.units += units
+        if self.units < self.target and not is_last:
+            return 0
+        group_units, self.units = self.units, 0
+        return group_units
+
+
+@dataclass(frozen=True)
+class StagePlan:
+    batches_per_epoch: int
+    optimizer_updates: int
+    min_drawings_per_epoch: int | None = None
+
+
+def plan_stage(
+    loader: DataLoader,
+    *,
+    epochs: int,
+    accumulate: int,
+    target_tokens: int,
+    limit_train: int | float | None,
+    count_drawings: bool = False,
+) -> StagePlan:
+    """Plan updates from the same epoch batches and input lengths used by training."""
+    batches = max(0, min(len(loader), batch_limit(loader, limit_train)))
+    if not batches or epochs <= 0:
+        return StagePlan(0, 0, 0 if count_drawings else None)
+
+    accumulate = max(1, accumulate)
+    if target_tokens <= 0 and not count_drawings:
+        return StagePlan(batches, ((batches + accumulate - 1) // accumulate) * epochs)
+
+    lengths = loader.dataset.lengths if target_tokens > 0 else None
+    updates = 0
+    min_drawings = len(loader.dataset) if count_drawings else None
+    for epoch in range(epochs):
+        group = UpdateGroup(target_tokens if lengths is not None else accumulate)
+        drawings = 0
+        for batch_number, indices in enumerate(
+            islice(loader.batch_sampler.batches_for_epoch(epoch), batches), start=1
+        ):
+            drawings += len(indices)
+            units = sum(lengths[i] for i in indices) if lengths is not None else 1
+            if group.add(units, is_last=batch_number == batches):
+                updates += 1
+        if min_drawings is not None:
+            min_drawings = min(min_drawings, drawings)
+    return StagePlan(batches, updates, min_drawings)
 
 
 def clamp_warmup(configured_warmup: int, stage_updates: int) -> int:
@@ -140,7 +175,7 @@ def clamp_warmup(configured_warmup: int, stage_updates: int) -> int:
     """
     if stage_updates <= 0:
         return 0
-    return min(configured_warmup, max(1, int(stage_updates * 0.8)))
+    return min(configured_warmup, stage_updates * 4 // 5)
 
 
 def _set_module_trainable(module: torch.nn.Module) -> None:

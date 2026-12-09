@@ -59,9 +59,15 @@ separate from legacy artifacts.
 The long-sequence fields are:
 
 - `data.batching.max_tokens_per_batch: 4096`
-- `trainer.training.target_tokens_per_step: 32768`
+- `trainer.training.target_tokens_per_step: 32768` counts unpadded input positions
+  per optimizer update, including start/end tokens.
 - `model.architecture.latent_expander_base_length: 200`
 - `data.sequence.truncate_long_sequences: false`
 
 Curriculum loaders filter by complete sequence length. They never shorten an
 example to make it enter an earlier stage.
+
+Before training, run `tts-stage-report --experiment anime_tok_dict_long
+--data-root <published-dataset>`. Pass the same batch limit to the report as to
+training, if overriding it. The report fails if a stage trains on fewer than
+`--min-examples` drawings per epoch and shows the warmup that will actually run.

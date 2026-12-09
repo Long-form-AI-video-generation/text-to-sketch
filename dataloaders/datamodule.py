@@ -63,7 +63,12 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
         self.epoch = 0
 
     def __iter__(self) -> Iterator[list[int]]:
-        rng = random.Random(self.seed + self.epoch)
+        batches = self.batches_for_epoch(self.epoch)
+        self.epoch += 1
+        yield from batches
+
+    def batches_for_epoch(self, epoch: int) -> list[list[int]]:
+        rng = random.Random(self.seed + epoch)
         buckets = self._build_buckets()
         batches: list[list[int]] = []
 
@@ -77,8 +82,7 @@ class LengthBucketBatchSampler(Sampler[list[int]]):
 
         if self.shuffle:
             rng.shuffle(batches)
-        self.epoch += 1
-        yield from batches
+        return batches
 
     def __len__(self) -> int:
         total = 0
@@ -128,16 +132,27 @@ class TokenBudgetBatchSampler(Sampler[list[int]]):
         self.drop_last = bool(drop_last)
         self.seed = int(seed)
         self.epoch = 0
+        self._batches = self._build_batches()
 
     def __iter__(self) -> Iterator[list[int]]:
-        batches = self._build_batches(self.seed + self.epoch if self.shuffle else None)
+        batches = self.batches_for_epoch(self.epoch)
         self.epoch += 1
         yield from batches
 
-    def __len__(self) -> int:
-        return len(self._build_batches(None))
+    def batches_for_epoch(self, epoch: int) -> list[list[int]]:
+        if not self.shuffle:
+            return self._batches
+        rng = random.Random(self.seed + epoch)
+        batches = [batch.copy() for batch in self._batches]
+        for batch in batches:
+            rng.shuffle(batch)
+        rng.shuffle(batches)
+        return batches
 
-    def _build_batches(self, shuffle_seed: int | None) -> list[list[int]]:
+    def __len__(self) -> int:
+        return len(self._batches)
+
+    def _build_batches(self) -> list[list[int]]:
         indices = list(range(len(self.lengths)))
         indices.sort(key=lambda index: self.lengths[index])
 
@@ -160,11 +175,6 @@ class TokenBudgetBatchSampler(Sampler[list[int]]):
             batch_max = max(batch_max, length)
         if batch and (not self.drop_last or self.max_batch_size is None or len(batch) == self.max_batch_size):
             batches.append(batch)
-        if shuffle_seed is not None:
-            rng = random.Random(shuffle_seed)
-            for values in batches:
-                rng.shuffle(values)
-            rng.shuffle(batches)
         return batches
 
 
@@ -403,11 +413,14 @@ class StrokeSequenceDataModule:
                 collate_fn=collate_fn,
             )
 
-        if is_train and bool(_get(self.config, "batching.bucket_by_length", False)):
+        if is_train:
+            boundaries = _get(self.config, "batching.bucket_boundaries", [256, 512, 1024, 2048])
+            if not _get(self.config, "batching.bucket_by_length", False):
+                boundaries = ()
             batch_sampler = LengthBucketBatchSampler(
                 dataset.lengths,
                 batch_size=batch_size,
-                boundaries=_get(self.config, "batching.bucket_boundaries", [256, 512, 1024, 2048]),
+                boundaries=boundaries,
                 shuffle=True,
                 drop_last=bool(_get(self.config, "batching.drop_last", False)),
                 seed=self.seed,
@@ -424,8 +437,6 @@ class StrokeSequenceDataModule:
         return DataLoader(
             dataset,
             batch_size=batch_size,
-            shuffle=is_train,
-            drop_last=bool(_get(self.config, "batching.drop_last", False)) if is_train else False,
             num_workers=num_workers,
             pin_memory=bool(_get(self.config, "batching.pin_memory", False)),
             persistent_workers=persistent_workers,

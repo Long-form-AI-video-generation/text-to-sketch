@@ -13,10 +13,17 @@ Covers:
 from __future__ import annotations
 
 import math
+import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 import torch
+import yaml
 
 from dataloaders.collate import TokenSequenceCollator
 from dataloaders.datamodule import (
@@ -24,10 +31,10 @@ from dataloaders.datamodule import (
     TokenBudgetBatchSampler,
     _round_up,
 )
+from scripts.sketchformer import stage_report, train
 from scripts.sketchformer.curriculum import (
     CurriculumStage,
     clamp_warmup,
-    compute_stage_updates,
     parse_curriculum,
 )
 
@@ -185,64 +192,114 @@ class TestPartialGradientGroup(unittest.TestCase):
 # 4. Skipped updates don't advance LR schedule
 # ---------------------------------------------------------------------------
 
-class TestSchedulerStepGuard(unittest.TestCase):
-    """The LR schedule must not advance when the optimizer step is skipped.
+class TestStageReport(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.config = {
+            "data": {
+                "dataset": {"root": str(self.root)},
+                "format": {"type": "stroke3"},
+                "sequence": {"max_length": 256},
+                "batching": {"batch_size": 8, "max_tokens_per_batch": 4096},
+            },
+            "trainer": {"training": {"max_epochs": 1, "target_tokens_per_step": 32768}},
+            "optimizer": {"scheduler": {"warmup_steps": 100}},
+            "model": {
+                "name": "sketchformer_continuous",
+                "input": {"max_seq_len": 256, "stroke_dim": 3},
+                "architecture": {
+                    "d_model": 16, "latent_dim": 16, "num_heads": 2,
+                    "num_encoder_layers": 1, "num_decoder_layers": 1, "dim_feedforward": 32,
+                },
+                "heads": {"reconstruction": {"num_mixtures": 2}},
+            },
+        }
+        np.savez(self.root / "valid.npz", x=np.zeros((1, 4, 3)), y=[0])
 
-    Note: in the current implementation the scheduler always steps with
-    the optimizer (not on micro-batch boundaries).  This test validates
-    that ``compute_stage_updates`` returns the correct count so the
-    cosine schedule is built with the right ``total_steps``.
-    """
+    def report(self, count: int, length: int, *args: str) -> tuple[int, str]:
+        np.savez(self.root / "train_000.npz", x=np.zeros((count, length, 3)), y=np.zeros(count))
+        config_path = self.root / "config.yaml"
+        config_path.write_text(yaml.safe_dump(self.config))
+        output = StringIO()
+        with patch("sys.argv", ["stage_report", "--config", str(config_path), *args]), redirect_stdout(output):
+            status = stage_report.main()
+        return status, output.getvalue()
 
-    def test_compute_stage_updates_batch_accumulation(self) -> None:
-        # 20 examples, batch_size=4 → 5 batches, accumulate=2 → 3 updates/epoch
-        updates = compute_stage_updates(
-            num_examples=20, epochs=3, batch_size=4, accumulate=2
+    def test_long_stage_counts_optimizer_updates_not_batches(self) -> None:
+        status, output = self.report(128, 256)
+        self.assertEqual(status, 0)
+        self.assertIn("min_train_drawings_per_epoch=128  optimizer_updates=1", output)
+        self.assertIn("warmup_steps=0/100", output)
+
+    def test_token_boundaries_and_batch_limit(self) -> None:
+        self.config["data"]["batching"]["batch_size"] = 1
+        self.config["trainer"]["training"]["target_tokens_per_step"] = 100
+        status, output = self.report(4, 70, "--min-examples", "1", "--limit-train-batches", "3")
+        self.assertEqual(status, 0)
+        self.assertIn("min_train_drawings_per_epoch=3  optimizer_updates=2", output)
+
+    def test_tiny_stage_fails_preflight(self) -> None:
+        status, output = self.report(3, 16)
+        self.assertEqual(status, 1)
+        self.assertIn("TINY(<10)", output)
+
+    def test_drop_last_can_leave_a_stage_without_updates(self) -> None:
+        self.config["data"]["batching"].update(max_tokens_per_batch=0, drop_last=True)
+        status, output = self.report(3, 16)
+        self.assertEqual(status, 1)
+        self.assertIn("NO_UPDATES", output)
+
+    def test_loader_configuration_errors_are_not_estimated_away(self) -> None:
+        self.config["data"]["batching"]["max_tokens_per_batch"] = 128
+        with self.assertRaisesRegex(ValueError, "exceeds max_tokens_per_batch"):
+            self.report(32, 256)
+
+    def run_training(self, output_dir: Path) -> tuple[int, str]:
+        log = StringIO()
+        args = [
+            "train", "--config", str(self.root / "config.yaml"),
+            "--device", "cpu", "--output-dir", str(output_dir),
+        ]
+        with patch("sys.argv", args), redirect_stdout(log), redirect_stderr(log):
+            result = train.main()
+        return result, log.getvalue()
+
+    def test_training_obeys_the_reported_step_budget(self) -> None:
+        self.config["data"]["batching"]["batch_size"] = 1
+        self.config["trainer"]["training"].update(
+            target_tokens_per_step=12, limit_train_batches=3, limit_val_batches=1,
         )
-        # 5 batches / 2 = ceil(2.5) = 3 updates * 3 epochs = 9
-        self.assertEqual(updates, 9)
+        self.config["optimizer"]["scheduler"]["type"] = "cosine_with_warmup"
+        status, report = self.report(6, 8, "--min-examples", "1")
+        self.assertEqual(status, 0)
+        self.assertIn("optimizer_updates=2", report)
+        self.assertIn("warmup_steps=1/100", report)
 
-    def test_compute_stage_updates_token_budget(self) -> None:
-        lengths = [100, 200, 300, 400]
-        total = sum(lengths)  # 1000
-        target = 500
-        updates = compute_stage_updates(
-            num_examples=4,
-            epochs=2,
-            batch_size=4,
-            accumulate=1,
-            target_tokens=target,
-            fitting_lengths=lengths,
-        )
-        # ceil(1000/500)=2 per epoch * 2 epochs = 4
-        self.assertEqual(updates, 4)
+        output_dir = self.root / "weights"
+        status, log = self.run_training(output_dir)
+        self.assertEqual(status, 0, log)
+        self.assertIn("total_steps=2 warmup=1", log)
+        stage_log = json.loads((output_dir / "stage_log.jsonl").read_text())
+        self.assertEqual(stage_log["global_step"], 2)
 
-    def test_compute_stage_updates_empty(self) -> None:
-        updates = compute_stage_updates(
-            num_examples=0, epochs=5, batch_size=4, accumulate=1
-        )
-        self.assertEqual(updates, 0)
+    def test_fresh_training_without_updates_preserves_previous_artifacts(self) -> None:
+        status, report = self.report(3, 257)
+        self.assertEqual(status, 1)
+        self.assertIn("NO_UPDATES", report)
+        output_dir = self.root / "weights"
+        output_dir.mkdir()
+        last_checkpoint = output_dir / "last.pt"
+        stage_log = output_dir / "stage_log.jsonl"
+        last_checkpoint.write_bytes(b"previous checkpoint")
+        stage_log.write_text("previous stage log")
 
-
-# ---------------------------------------------------------------------------
-# 5. Stage report counts (via compute_stage_updates)
-# ---------------------------------------------------------------------------
-
-class TestStageReportCounts(unittest.TestCase):
-    """Verify the numbers the stage report would display."""
-
-    def test_single_example_single_epoch(self) -> None:
-        updates = compute_stage_updates(
-            num_examples=1, epochs=1, batch_size=1, accumulate=1
-        )
-        self.assertEqual(updates, 1)
-
-    def test_round_up_batches(self) -> None:
-        # 7 examples, batch=3 → 3 batches, accumulate=2 → 2 updates, 2 epochs → 4
-        updates = compute_stage_updates(
-            num_examples=7, epochs=2, batch_size=3, accumulate=2
-        )
-        self.assertEqual(updates, 4)
+        status, log = self.run_training(output_dir)
+        self.assertEqual(status, 1)
+        self.assertIn("No optimizer updates were performed", log)
+        self.assertEqual(last_checkpoint.read_bytes(), b"previous checkpoint")
+        self.assertEqual(stage_log.read_text(), "previous stage log")
 
 
 # ---------------------------------------------------------------------------

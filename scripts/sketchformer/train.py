@@ -9,6 +9,7 @@ import math
 import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -38,7 +39,6 @@ from core.metrics import reconstruction_metrics
 from dataloaders import StrokeSequenceDataModule
 from dataloaders.datamodule import SequenceLengthSubset
 from scripts.sketchformer.config import (
-    batch_limit,
     compose_training_config,
     format_logs,
     limited,
@@ -46,9 +46,10 @@ from scripts.sketchformer.config import (
     resolve_device,
 )
 from scripts.sketchformer.curriculum import (
+    UpdateGroup,
     clamp_warmup,
-    compute_stage_updates,
     parse_curriculum,
+    plan_stage,
     resume_epoch_for_stage,
     set_trainable_scope,
 )
@@ -104,14 +105,6 @@ def _checkpoint_dir(config: dict[str, Any]) -> Path:
     output_root = get_nested(config, "paths.output_root", "weights/finetuned")
     run_name = get_nested(config, "experiment.name", "sketchformer-run")
     return PROJECT_ROOT / output_root / run_name
-
-
-def _total_optimizer_steps(config: dict[str, Any], train_loader: Any) -> int:
-    max_epochs = int(get_nested(config, "trainer.training.max_epochs", 1))
-    limit_train = get_nested(config, "trainer.training.limit_train_batches", 1.0)
-    accumulate = int(get_nested(config, "trainer.training.accumulate_grad_batches", 1))
-    batches = batch_limit(train_loader, limit_train)
-    return max(1, math.ceil(batches / max(1, accumulate)) * max_epochs)
 
 
 def _divide_gradients(model: torch.nn.Module, divisor: float) -> None:
@@ -388,13 +381,8 @@ def main() -> int:
     # ------------------------------------------------------------------
     held_out_loader = datamodule.val_dataloader(max_sequence_length=None)
 
-    # Stage-progression log written alongside checkpoints.
-    # Truncate on fresh runs so old rows don't mix with new ones;
-    # append only when resuming from a checkpoint.
     stage_log_path = checkpoint_dir / "stage_log.jsonl"
-    stage_log_path.parent.mkdir(parents=True, exist_ok=True)
-    if not resume_path and stage_log_path.exists():
-        stage_log_path.write_text("")
+    append_stage_log = bool(resume_path)
 
     for stage_index, stage in enumerate(curriculum_stages):
         start_stage_epoch = resume_epoch_for_stage(
@@ -426,6 +414,17 @@ def main() -> int:
             global_epoch += stage.epochs
             continue
         train_loader = datamodule.train_dataloader(stage.max_length)
+        plan = plan_stage(
+            train_loader,
+            epochs=stage.epochs,
+            accumulate=accumulate,
+            target_tokens=target_tokens,
+            limit_train=limit_train,
+        )
+        if not plan.optimizer_updates:
+            print(f"[curriculum] WARNING stage={stage.name} has no training batches — skipping")
+            global_epoch += stage.epochs
+            continue
 
         try:
             valid_loader = datamodule.val_dataloader(stage.max_length)
@@ -439,14 +438,7 @@ def main() -> int:
             optimizer_config.setdefault("optimizer", {})["lr"] = stage.learning_rate
         optimizer = build_optimizer(raw_model, optimizer_config)
 
-        # Compute total optimizer updates for this stage.
-        if target_tokens > 0:
-            dataset_tokens = sum(int(length) for length in train_loader.dataset.lengths)
-            total_steps = max(1, math.ceil(dataset_tokens / target_tokens) * stage.epochs)
-        else:
-            stage_config = copy.deepcopy(config)
-            stage_config["trainer"]["training"]["max_epochs"] = stage.epochs
-            total_steps = _total_optimizer_steps(stage_config, train_loader)
+        total_steps = plan.optimizer_updates
 
         # ------------------------------------------------------------------
         # Fix: clamp warmup so it never exceeds the stage's update budget.
@@ -496,54 +488,40 @@ def main() -> int:
             model.train()
             optimizer.zero_grad(set_to_none=True)
             train_logs = []
-            num_batches = batch_limit(train_loader, limit_train)
-            accumulated_tokens = 0
-            accumulated_micro = 0  # micro-batches accumulated so far
+            train_loader.batch_sampler.epoch = stage_epoch
+            group = UpdateGroup(target_tokens if target_tokens > 0 else accumulate)
+            accumulated_loss_tokens = 0
+            step_before_epoch = global_step
 
-            for batch_index, batch in enumerate(limited(train_loader, limit_train)):
+            for batch_number, batch in enumerate(
+                islice(train_loader, plan.batches_per_epoch), start=1
+            ):
+                # The update budget counts input positions, not shifted decoder targets.
+                units = int(batch["lengths"].sum().item()) if target_tokens > 0 else 1
                 batch = move_to_device(batch, device)
                 with _autocast_context(device, precision):
                     output = model(batch)
                     loss_output = loss_fn(output, batch)
-                    batch_tokens = int(
-                        loss_output.valid_tokens.item()
-                        if loss_output.valid_tokens is not None
-                        else batch["valid_mask"].sum().item()
-                    )
-                    scaled_loss = (
-                        loss_output.total * batch_tokens
-                        if target_tokens > 0
-                        else loss_output.total / accumulate
-                    )
+                    if target_tokens > 0:
+                        valid = loss_output.valid_tokens
+                        batch_loss_tokens = int(
+                            (valid if valid is not None else batch["valid_mask"].sum()).item()
+                        )
+                        accumulated_loss_tokens += batch_loss_tokens
+                        scaled_loss = loss_output.total * batch_loss_tokens
+                    else:
+                        scaled_loss = loss_output.total / accumulate
 
                 precision.scaler.scale(scaled_loss).backward()
-                accumulated_tokens += batch_tokens
-                accumulated_micro += 1
                 train_logs.append(loss_output.as_log_dict(prefix="train"))
 
-                is_full_accumulation = (
-                    (target_tokens > 0 and accumulated_tokens >= target_tokens)
-                    or (target_tokens <= 0 and (batch_index + 1) % accumulate == 0)
-                )
-                is_last_batch = (batch_index + 1) == num_batches
-
-                should_step = is_full_accumulation or is_last_batch
-
-                if should_step:
+                group_units = group.add(units, is_last=batch_number == plan.batches_per_epoch)
+                if group_units:
                     precision.scaler.unscale_(optimizer)
                     if target_tokens > 0:
-                        _divide_gradients(raw_model, float(accumulated_tokens))
-                    elif not is_full_accumulation and is_last_batch:
-                        # -------------------------------------------------------
-                        # Fix: partial gradient group at epoch/stage end.
-                        # Re-weight so the final partial group has the correct
-                        # effective learning-rate contribution.  The loss was
-                        # divided by ``accumulate`` in each micro-batch; we
-                        # need to multiply by ``accumulate / actual`` to
-                        # compensate.
-                        # -------------------------------------------------------
-                        correction = float(accumulate) / float(accumulated_micro)
-                        _divide_gradients(raw_model, 1.0 / correction)
+                        _divide_gradients(raw_model, float(accumulated_loss_tokens))
+                    elif group_units != accumulate:
+                        _divide_gradients(raw_model, group_units / accumulate)
                     if grad_clip is not None:
                         torch.nn.utils.clip_grad_norm_(raw_model.parameters(), float(grad_clip))
 
@@ -564,17 +542,20 @@ def main() -> int:
                         global_step += 1
 
                     optimizer.zero_grad(set_to_none=True)
-                    accumulated_tokens = 0
-                    accumulated_micro = 0
+                    accumulated_loss_tokens = 0
 
-                if (batch_index + 1) % log_every == 0:
+                if batch_number % log_every == 0:
                     current_lr = optimizer.param_groups[0]["lr"]
                     print(
                         f"stage={stage.name} epoch={stage_epoch + 1} "
-                        f"batch={batch_index + 1} lr={current_lr:.8g} "
+                        f"batch={batch_number} lr={current_lr:.8g} "
                         f"step={global_step} "
                         f"{format_logs(train_logs[-1])}"
                     )
+
+            if global_step == step_before_epoch:
+                print(f"[curriculum] WARNING stage={stage.name} epoch={stage_epoch + 1} made no optimizer updates")
+                continue
 
             train_weight_key = (
                 "train/valid_tokens"
@@ -639,8 +620,9 @@ def main() -> int:
                 stage_entry[key] = float(value.detach().cpu())
             for key, value in held_out_logs.items():
                 stage_entry[key] = float(value.detach().cpu())
-            with open(stage_log_path, "a", encoding="utf-8") as log_file:
+            with stage_log_path.open("a" if append_stage_log else "w", encoding="utf-8") as log_file:
                 log_file.write(json.dumps(stage_entry) + "\n")
+            append_stage_log = True
 
             is_final_stage = stage_index == len(curriculum_stages) - 1
             if (
@@ -654,6 +636,9 @@ def main() -> int:
                 )
                 break
 
+    if resume_result is None and global_step == 0:
+        print("[error] No optimizer updates were performed; no checkpoint was written.", file=sys.stderr)
+        return 1
     return 0
 
 
