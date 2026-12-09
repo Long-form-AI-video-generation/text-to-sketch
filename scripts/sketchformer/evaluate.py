@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ from builders.config_utils import get_nested
 from core import average_logs, load_checkpoint, move_to_device
 from core.metrics import reconstruction_metrics
 from dataloaders import StrokeSequenceDataModule
+from dataloaders.dataset_snapshot import DatasetSnapshot
 from metrics.sketchformer.reconstruction import (
     attach_reconstruction_render_metadata,
     collect_generated_reconstruction_examples,
@@ -75,8 +77,8 @@ def parse_args() -> argparse.Namespace:
         "--preprocessing-manifest",
         default=None,
         help=(
-            "JSONL manifest containing source_path and Stroke5Transform metadata. "
-            "When omitted, nearby preprocessing_manifest.jsonl files are detected."
+            "JSON or JSONL manifest containing source paths and Stroke5Transform metadata. "
+            "When omitted, use the dataset's published report or look for a nearby manifest."
         ),
     )
     parser.add_argument(
@@ -127,6 +129,8 @@ def _resolve_project_path(path: str | Path) -> Path:
 def _discover_preprocessing_manifest(
     config: dict[str, Any],
     explicit_path: str | None,
+    *,
+    snapshot: DatasetSnapshot | None = None,
 ) -> Path | None:
     if explicit_path:
         manifest = _resolve_project_path(explicit_path)
@@ -134,58 +138,36 @@ def _discover_preprocessing_manifest(
             raise FileNotFoundError(f"Preprocessing manifest does not exist: {manifest}")
         return manifest
 
-    dataset_root = _resolve_project_path(
-        str(get_nested(config, "data.dataset.root"))
-    )
-    candidates: list[Path] = []
-    report_path = dataset_root / "preparation_report.json"
-    expected_build_id: str | None = None
-    meta_path = dataset_root / "meta.npz"
-    if meta_path.is_file():
-        with np.load(meta_path, allow_pickle=True) as metadata:
-            if "report_file" in metadata:
-                report_path = dataset_root / str(metadata["report_file"])
-                expected_build_id = str(metadata["build_id"])
-                if not report_path.is_file():
-                    raise FileNotFoundError(
-                        f"Published preparation report does not exist: {report_path}"
-                    )
-    if report_path.is_file():
-        import json
-
-        report = json.loads(report_path.read_text(encoding="utf-8"))
-        if expected_build_id is not None and report.get("build_id") != expected_build_id:
+    if snapshot is None:
+        dataset_root = _resolve_project_path(str(get_nested(config, "data.dataset.root")))
+        metadata_file = str(get_nested(config, "data.dataset.metadata_file", "meta.npz"))
+        snapshot = DatasetSnapshot(dataset_root, metadata_file)
+    dataset_root = snapshot.root
+    if snapshot.report_path is not None:
+        report = json.loads(snapshot.report_path.read_text(encoding="utf-8"))
+        if report.get("build_id") != snapshot.metadata["build_id"]:
             raise ValueError(
-                f"Preparation report build ID differs from active dataset: {report_path}"
+                f"Preparation report build ID differs from the dataset snapshot: {snapshot.report_path}"
             )
-        if report.get("manifest_path"):
-            manifest_path = _resolve_project_path(str(report["manifest_path"]))
-            if not manifest_path.is_file():
-                raise FileNotFoundError(
-                    f"Published preprocessing manifest does not exist: {manifest_path}"
-                )
-            candidates.append(manifest_path)
-        source_dir = report.get("source_dir")
-        if source_dir:
-            candidates.append(
-                _resolve_project_path(str(source_dir)).parent
-                / "preprocessing_manifest.jsonl"
-            )
-    candidates.extend(
-        [
-            dataset_root.parent / "preprocessing_manifest.jsonl",
-            dataset_root.parent.parent / "preprocessing_manifest.jsonl",
-        ]
-    )
+        if manifest_name := report.get("manifest_path"):
+            manifest = _resolve_project_path(str(manifest_name))
+            if not manifest.is_file():
+                raise FileNotFoundError(f"Published preprocessing manifest does not exist: {manifest}")
+            return manifest
+        return None
 
-    seen: set[Path] = set()
-    for candidate in candidates:
-        resolved = candidate.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if resolved.is_file():
-            return resolved
+    candidate_dirs = []
+    report_path = dataset_root / "preparation_report.json"
+    if not snapshot.published and report_path.is_file():
+        report = json.loads(report_path.read_text(encoding="utf-8"))
+        if source_dir := report.get("source_dir"):
+            candidate_dirs.append(_resolve_project_path(str(source_dir)).parent)
+    candidate_dirs.extend((dataset_root.parent, dataset_root.parent.parent))
+    for directory in candidate_dirs:
+        for name in ("preprocessing_manifest.jsonl", "preprocessing_manifest.json"):
+            candidate = directory / name
+            if candidate.is_file():
+                return candidate.resolve()
     return None
 
 
@@ -223,6 +205,7 @@ def main() -> int:
         render_manifest = _discover_preprocessing_manifest(
             config,
             args.preprocessing_manifest,
+            snapshot=datamodule.dataset_snapshot,
         )
         if render_manifest is not None:
             render_metadata = load_reconstruction_render_metadata(

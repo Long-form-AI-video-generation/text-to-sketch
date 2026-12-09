@@ -11,6 +11,7 @@ from typing import Any
 from torch.utils.data import DataLoader, Dataset, Sampler
 
 from dataloaders.collate import Stroke3Collator, TokenSequenceCollator
+from dataloaders.dataset_snapshot import DatasetSnapshot, TOKEN_FORMATS
 from dataloaders.stroke_sequence_dataset import StrokeSequenceDataset
 from dataloaders.transforms import Stroke3Transform, TokenSequenceTransform
 
@@ -196,6 +197,8 @@ class StrokeSequenceDataModule:
         self.project_root = Path(project_root) if project_root is not None else Path.cwd()
         self.seed = int(seed)
 
+        self._dataset_snapshot: DatasetSnapshot | None = None
+
         self.train_dataset: StrokeSequenceDataset | None = None
         self.valid_dataset: StrokeSequenceDataset | None = None
         self.test_dataset: StrokeSequenceDataset | None = None
@@ -206,7 +209,7 @@ class StrokeSequenceDataModule:
 
     @property
     def uses_token_format(self) -> bool:
-        return self.format_type in {"tok_dict", "token", "tokens"}
+        return self.format_type in TOKEN_FORMATS
 
     def setup(self, stage: str | None = None) -> None:
         if stage in {None, "fit"}:
@@ -214,6 +217,15 @@ class StrokeSequenceDataModule:
             self.valid_dataset = self._make_dataset("valid")
         if stage in {None, "test"}:
             self.test_dataset = self._make_dataset("test")
+
+    @property
+    def dataset_snapshot(self) -> DatasetSnapshot:
+        """Pin the active registry across all stages of this data module."""
+        if self._dataset_snapshot is None:
+            root = Path(_get(self.config, "dataset.root"))
+            metadata_file = str(_get(self.config, "dataset.metadata_file", "meta.npz"))
+            self._dataset_snapshot = DatasetSnapshot(self.project_root / root, metadata_file)
+        return self._dataset_snapshot
 
     def train_dataloader(self, max_sequence_length: int | None = None) -> DataLoader:
         if self.train_dataset is None:
@@ -248,10 +260,6 @@ class StrokeSequenceDataModule:
         return self._make_loader(self.test_dataset, split="test")
 
     def _make_dataset(self, split: str) -> StrokeSequenceDataset:
-        root = Path(_get(self.config, "dataset.root"))
-        if not root.is_absolute():
-            root = self.project_root / root
-
         if self.uses_token_format:
             transform = TokenSequenceTransform(
                 split=split,
@@ -285,12 +293,11 @@ class StrokeSequenceDataModule:
             )
 
         return StrokeSequenceDataset(
-            root=root,
+            root=self.dataset_snapshot,
             split=split,
             train_pattern=str(_get(self.config, "dataset.train_pattern", "train_*.npz")),
             valid_file=str(_get(self.config, "dataset.valid_file", "valid.npz")),
             test_file=str(_get(self.config, "dataset.test_file", "test.npz")),
-            metadata_file=str(_get(self.config, "dataset.metadata_file", "meta.npz")),
             format_type=self.format_type,
             transform=transform,
             max_cached_files=int(_get(self.config, "preprocessing.max_cached_files", 2)),

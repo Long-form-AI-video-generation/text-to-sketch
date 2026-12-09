@@ -21,6 +21,8 @@ class RunPipelineCliTest(unittest.TestCase):
             sketches_dir.mkdir()
             for index in range(2):
                 (sketches_dir / f"sketch_{index}.png").write_bytes(b"")
+            (sketches_dir / "not_a_png.jpg").write_bytes(b"")
+            (sketches_dir / "not_a_file.png").mkdir()
 
             with (
                 patch.object(run_pipeline_cli, "_prompt_int") as prompt_int,
@@ -70,6 +72,7 @@ class RunPipelineCliTest(unittest.TestCase):
                 fail_on_overlength=False,
                 extractor_name=None,
                 num_workers=8,
+                build_id=None,
             )
 
     def test_cli_rejects_non_positive_worker_count(self) -> None:

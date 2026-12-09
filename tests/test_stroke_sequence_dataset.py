@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from dataloaders import StrokeSequenceDataset
+from tests.dataset_fixture import write_token_build
 
 
 def _stroke(length: int) -> np.ndarray:
@@ -21,12 +22,6 @@ def _write_chunk(path: Path, lengths: list[int]) -> None:
     sketches = np.asarray([_stroke(length) for length in lengths], dtype=object)
     labels = np.zeros(len(lengths), dtype=np.int32)
     np.savez_compressed(path, x=sketches, y=labels)
-
-
-def _write_token_chunk(path: Path, sequences: list[list[int]]) -> None:
-    tokens = np.asarray([np.asarray(seq, dtype=np.int64) for seq in sequences], dtype=object)
-    labels = np.zeros(len(sequences), dtype=np.int32)
-    np.savez_compressed(path, x=tokens, y=labels)
 
 
 class StrokeSequenceDatasetTest(unittest.TestCase):
@@ -50,13 +45,9 @@ class StrokeSequenceDatasetTest(unittest.TestCase):
     def test_loads_tok_dict_train_chunks(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write_token_chunk(root / "train_000.npz", [[1002, 1, 1003], [1002, 2, 1001, 1003]])
-            np.savez(
-                root / "meta.npz",
-                is_published=True,
-                train_chunks=np.asarray(["train_000.npz"], dtype=object),
-                train_chunk_counts=np.asarray([2], dtype=np.int32),
-                n_samples_train=2,
+            write_token_build(
+                root, "sample-build",
+                train=[("first", [1002, 1, 1003]), ("second", [1002, 2, 1001, 1003])],
             )
 
             dataset = StrokeSequenceDataset(
@@ -74,35 +65,36 @@ class StrokeSequenceDatasetTest(unittest.TestCase):
     def test_versioned_metadata_rejects_same_count_swapped_ids(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            tokens = np.asarray([np.asarray([1002, 1, 1003]) for _ in range(2)], dtype=object)
-            np.savez_compressed(root / "train_000.npz", x=tokens, y=np.asarray([0, 0]),
-                                sample_ids=np.asarray(["second", "first"], dtype=object))
-            np.savez(root / "meta.npz", schema_version=2, is_published=True, format="tok_dict",
-                     train_chunks=np.asarray(["train_000.npz"], dtype=object),
-                     train_chunk_counts=np.asarray([2]), n_samples_train=2,
-                     train_sample_ids=np.asarray(["first", "second"], dtype=object),
-                     valid_sample_ids=np.asarray([], dtype=object),
-                     test_sample_ids=np.asarray([], dtype=object))
+            version = write_token_build(
+                root, "sample-build",
+                train=[("first", [1002, 1, 1003]), ("second", [1002, 2, 1003])],
+            )
+            np.savez(
+                version / "train_000.npz",
+                x=[[1002, 2, 1003], [1002, 1, 1003]], y=[0, 0],
+                sample_ids=["second", "first"],
+            )
             with self.assertRaisesRegex(ValueError, "Sample IDs mismatch"):
                 StrokeSequenceDataset(root, split="train", format_type="tok_dict")
 
     def test_versioned_metadata_rejects_missing_chunk_or_metadata_identity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            _write_token_chunk(root / "train_000.npz", [[1002, 1, 1003]])
-            meta = {
-                "schema_version": 2, "is_published": True, "format": "tok_dict",
-                "train_chunks": np.asarray(["train_000.npz"], dtype=object),
-                "train_sample_ids": np.asarray(["first"], dtype=object),
-                "valid_sample_ids": np.asarray([], dtype=object),
-                "test_sample_ids": np.asarray([], dtype=object),
-            }
-            np.savez(root / "meta.npz", **meta)
+            version = write_token_build(root, "sample-build", train=[("first", [1002, 1, 1003])])
+            np.savez(version / "train_000.npz", x=[[1002, 1, 1003]], y=[0])
             with self.assertRaisesRegex(ValueError, "Missing sample_ids in published chunk"):
                 StrokeSequenceDataset(root, split="train", format_type="tok_dict")
-            del meta["train_sample_ids"]
-            np.savez(root / "meta.npz", **meta)
+            with np.load(root / "meta.npz") as metadata:
+                keys = {key: metadata[key] for key in metadata.files if key != "train_sample_ids"}
+            np.savez(root / "meta.npz", **keys)
             with self.assertRaisesRegex(ValueError, "Missing train_sample_ids in published metadata"):
+                StrokeSequenceDataset(root, split="train", format_type="tok_dict")
+
+    def test_unversioned_token_metadata_requires_fresh_rebuild(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            np.savez(root / "meta.npz", format="tok_dict", is_published=True)
+            with self.assertRaisesRegex(ValueError, "rebuild the dataset at a fresh path"):
                 StrokeSequenceDataset(root, split="train", format_type="tok_dict")
 
     def test_raises_for_missing_split_files(self) -> None:

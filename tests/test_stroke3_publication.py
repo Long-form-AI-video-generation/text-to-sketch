@@ -78,6 +78,10 @@ class Stroke3PublicationTest(unittest.TestCase):
         self.assertEqual(
             len(StrokeSequenceDataset(self.target, split="train")), 3
         )
+        archived = str((previous_version / "meta.npz").relative_to(self.target))
+        self.assertEqual(
+            len(StrokeSequenceDataset(self.target, split="train", metadata_file=archived)), 3
+        )
 
     def test_failed_metadata_swap_leaves_active_dataset_intact(self) -> None:
         self._prepare()
@@ -110,6 +114,13 @@ class Stroke3PublicationTest(unittest.TestCase):
         self.assertEqual(
             len(StrokeSequenceDataset(self.target, split="train")), 3
         )
+        versions = [
+            path for path in (self.target / "versions").iterdir()
+            if path.is_dir() and path != previous_chunks[0].parent
+        ]
+        (interrupted,) = versions
+        with self.assertRaisesRegex(RuntimeError, "has not been activated"):
+            StrokeSequenceDataset(interrupted, split="train")
 
     def test_legacy_metadata_is_retained_for_reopening(self) -> None:
         self.target.mkdir()
@@ -122,7 +133,6 @@ class Stroke3PublicationTest(unittest.TestCase):
             train_chunks=np.asarray(["train_000.npz"], dtype=object),
             train_chunk_counts=np.asarray([1], dtype=np.int32),
             n_samples_train=1,
-            is_published=True,
         )
 
         self._prepare()

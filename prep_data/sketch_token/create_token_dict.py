@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import pickle
 import sys
@@ -80,6 +81,12 @@ def get_token_dict_fingerprint(token_dict_dir: Path | str) -> str:
     if not npy_path.exists():
         raise FileNotFoundError(f"Codebook file not found in {token_dict_dir}: {npy_path}")
     return hashlib.sha256(npy_path.read_bytes()).hexdigest()
+
+
+def load_codebook_with_fingerprint(path: Path) -> tuple[np.ndarray, str]:
+    """Load the array and fingerprint the exact same serialized bytes."""
+    contents = path.read_bytes()
+    return np.load(io.BytesIO(contents), allow_pickle=False), hashlib.sha256(contents).hexdigest()
 
 
 def save_codebook(

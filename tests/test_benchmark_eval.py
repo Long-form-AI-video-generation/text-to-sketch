@@ -21,6 +21,7 @@ from evals.benchmark_eval import _load_model_checkpoint
 from evals.benchmark_manifest import annotate_sample
 from evals.failure_analysis import analyze_tf_fr_gap
 from scripts.sketchformer.config import compose_training_config
+from tests.dataset_fixture import write_token_build
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -75,15 +76,11 @@ class BenchmarkIntegrationTest(unittest.TestCase):
         self.out = self.root / "results"
 
     def write_data(self, sequences):
-        x = np.empty(len(sequences), dtype=object)
-        x[:] = [np.array(seq, dtype=np.int64) for seq in sequences]
-        np.savez(
-            self.data / "valid.npz",
-            x=x,
-            y=np.zeros(len(x), dtype=np.int64),
-            sample_ids=np.array([f"sample-{i}" for i in range(len(x))]),
+        build_id = "first" if not (self.data / "meta.npz").is_file() else "replacement"
+        write_token_build(
+            self.data, build_id,
+            valid=[(f"sample-{i}", sequence) for i, sequence in enumerate(sequences)],
         )
-        np.savez(self.data / "meta.npz", is_published=True, format="tok_dict")
 
     def run_benchmark(self, name, *extra, success=True):
         env = dict(os.environ)

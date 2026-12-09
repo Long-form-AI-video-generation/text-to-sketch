@@ -19,6 +19,7 @@ import shutil
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 try:
     from tqdm import tqdm
@@ -226,62 +227,82 @@ def move_rejected(src: Path, dst: Path) -> None:
     shutil.move(str(src), str(dst))
 
 
-def write_report(report_path: Path, results: list[FilterResult]) -> None:
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    with report_path.open("x", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(
-            handle,
-            fieldnames=[
-                "path",
-                "relative_path",
-                "point_count",
-                "raw_point_count",
-                "simplified_point_count",
-                "kept",
-                "action",
-                "error",
-            ],
+def _write_report(handle: TextIO, results: list[FilterResult]) -> None:
+    writer = csv.DictWriter(
+        handle,
+        fieldnames=[
+            "path",
+            "relative_path",
+            "point_count",
+            "raw_point_count",
+            "simplified_point_count",
+            "kept",
+            "action",
+            "error",
+        ],
+    )
+    writer.writeheader()
+    for result in results:
+        writer.writerow(
+            {
+                "path": str(result.path),
+                "relative_path": str(result.relative_path),
+                "point_count": result.point_count,
+                "raw_point_count": result.raw_point_count,
+                "simplified_point_count": result.simplified_point_count,
+                "kept": result.kept,
+                "action": result.action,
+                "error": result.error,
+            }
         )
-        writer.writeheader()
-        for result in results:
-            writer.writerow(
-                {
-                    "path": str(result.path),
-                    "relative_path": str(result.relative_path),
-                    "point_count": result.point_count,
-                    "raw_point_count": result.raw_point_count,
-                    "simplified_point_count": result.simplified_point_count,
-                    "kept": result.kept,
-                    "action": result.action,
-                    "error": result.error,
-                }
-            )
 
 
 def filter_sketches(args: argparse.Namespace) -> list[FilterResult]:
     input_dir = args.input_dir.resolve()
-    output_dir = args.output_dir.resolve()
-    rejected_dir = args.rejected_dir.resolve()
-    report_path = args.report_path.resolve()
-    if report_path.exists():
+    report_path = args.report_path
+    if report_path.exists() or report_path.is_symlink():
         raise FileExistsError(f"Filter report already exists: {report_path}. Choose a new --report-path.")
+    report_location = report_path.resolve()
     destination = (
-        output_dir if args.action == "copy-kept"
-        else rejected_dir if args.action == "move-rejected"
+        args.output_dir if args.action == "copy-kept"
+        else args.rejected_dir if args.action == "move-rejected"
         else None
     )
-    if destination is not None:
-        if destination == input_dir or destination in input_dir.parents or input_dir in destination.parents:
-            raise ValueError("Filter destination must not overlap the input directory")
-        if report_path == destination or report_path in destination.parents:
-            raise ValueError("Filter report path cannot be the output directory or its parent")
-        destination.mkdir(parents=True, exist_ok=False)
-
 
     sketches = collect_sketches(input_dir)
     if args.limit is not None:
         sketches = sketches[: args.limit]
 
+    if destination is not None:
+        destination_location = destination.resolve()
+        if (
+            destination_location.is_relative_to(input_dir)
+            or input_dir.is_relative_to(destination_location)
+        ):
+            raise ValueError("Filter destination must not overlap the input directory")
+        if destination_location.is_relative_to(report_location):
+            raise ValueError("Filter report path cannot be the output directory or its parent")
+        if report_location.is_relative_to(destination_location):
+            report_relative = report_location.relative_to(destination_location)
+            for path in sketches:
+                sample_relative = path.relative_to(input_dir)
+                if (
+                    sample_relative.is_relative_to(report_relative)
+                    or report_relative.is_relative_to(sample_relative)
+                ):
+                    raise ValueError("Filter report path must not overlap a sketch output path")
+        destination.mkdir(parents=True, exist_ok=False)
+
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    with report_path.open("x", newline="", encoding="utf-8") as handle:
+        results = _filter_samples(args, input_dir, sketches)
+        _write_report(handle, results)
+    return results
+
+
+def _filter_samples(
+    args: argparse.Namespace, input_dir: Path, sketches: list[Path]
+) -> list[FilterResult]:
     results: list[FilterResult] = []
     for path in tqdm(sketches, desc="Filtering sketches", unit="sketch"):
         relative_path = path.relative_to(input_dir)
@@ -297,10 +318,10 @@ def filter_sketches(args: argparse.Namespace) -> list[FilterResult]:
             action = "kept" if kept else "rejected"
 
             if args.action == "copy-kept" and kept:
-                copy_kept(path, output_dir / relative_path)
+                copy_kept(path, args.output_dir / relative_path)
                 action = "copied"
             elif args.action == "move-rejected" and not kept:
-                move_rejected(path, rejected_dir / relative_path)
+                move_rejected(path, args.rejected_dir / relative_path)
                 action = "moved"
             elif args.action == "delete-rejected" and not kept:
                 path.unlink()
@@ -377,7 +398,6 @@ def main() -> None:
         sys.exit(1)
 
     results = filter_sketches(args)
-    write_report(args.report_path, results)
     print_summary(args, results)
 
 

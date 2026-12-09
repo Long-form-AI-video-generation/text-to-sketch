@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any
 
 from utils.paths import (
     DEFAULT_FILTERED_SKETCHES_DIR,
@@ -44,7 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--sketches-dir",
         type=Path,
         default=DEFAULT_FILTERED_SKETCHES_DIR,
-        help=f"Filtered sketch image directory (default: {DEFAULT_FILTERED_SKETCHES_DIR}).",
+        help=f"Directory of filtered PNG sketches (default: {DEFAULT_FILTERED_SKETCHES_DIR}).",
     )
     parser.add_argument(
         "--stroke5-dir",
@@ -144,7 +143,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--build-id",
         default=None,
-        help="Explicit build/run identifier recorded in manifest and token files; use a new ID per run.",
+        help=(
+            "Unique build identifier recorded in the manifest and token archives. "
+            "Start with an ASCII letter or digit; use only letters, digits, _, . and -."
+        ),
     )
     parser.add_argument(
         "--seed",
@@ -201,29 +203,29 @@ def main(argv: list[str] | None = None) -> None:
     stroke5_dir = args.stroke5_dir
     sketch_token_dir = args.sketch_token_dir
 
-    available = list(sketches_dir.rglob("*.png"))
+    available = sum(1 for path in sketches_dir.rglob("*.png") if path.is_file())
 
     print(_BANNER)
-    print(f"\n  Available sketches : {len(available)}")
+    print(f"\n  Available PNG sketches : {available}")
 
     if not available:
         print(f"\n[error] No sketches found in {sketches_dir}")
-        print("        Run 'python scripts/prepare_data/filter_sketches_by_points.py' first.")
+        print("        Run 'tts-filter-sketches' first.")
         sys.exit(1)
 
-    default_n = min(50, len(available))
+    default_n = min(50, available)
     if args.n_sketches is None:
         n = _prompt_int(
             f"\nHow many sketches to process? [default: {default_n}]: ",
             default=default_n,
             lo=1,
-            hi=len(available),
+            hi=available,
         )
     else:
         if args.n_sketches < 1:
             print("\n[error] --n-sketches must be at least 1.")
             sys.exit(1)
-        n = min(args.n_sketches, len(available))
+        n = min(args.n_sketches, available)
 
     if args.num_workers < 1:
         print("\n[error] --num-workers must be at least 1.")
@@ -236,29 +238,26 @@ def main(argv: list[str] | None = None) -> None:
         f"using {args.num_workers} worker(s)."
     )
 
-    pipeline_kwargs: dict[str, Any] = {
-        "sketches_dir": sketches_dir,
-        "stroke5_dir": stroke5_dir,
-        "sketch_token_dir": sketch_token_dir,
-        "n_sketches": n,
-        "ordering": ordering,
-        "rdp_epsilon": args.rdp_epsilon,
-        "codebook_K": args.codebook_k,
-        "seed": args.seed,
-        "vectorizer": args.vectorizer,
-        "threshold_profile": args.threshold_profile,
-        "max_token_length": args.max_token_length,
-        "max_geometry_error": args.max_geometry_error,
-        "token_dict_dir": args.token_dict_dir,
-        "manifest_path": args.manifest,
-        "fail_on_overlength": args.fail_on_overlength,
-        "extractor_name": args.extractor_name,
-        "num_workers": args.num_workers,
-    }
-    if getattr(args, "build_id", None) is not None:
-        pipeline_kwargs["build_id"] = args.build_id
-
-    run_pipeline(**pipeline_kwargs)
+    run_pipeline(
+        sketches_dir=sketches_dir,
+        stroke5_dir=stroke5_dir,
+        sketch_token_dir=sketch_token_dir,
+        n_sketches=n,
+        ordering=ordering,
+        rdp_epsilon=args.rdp_epsilon,
+        codebook_K=args.codebook_k,
+        seed=args.seed,
+        vectorizer=args.vectorizer,
+        threshold_profile=args.threshold_profile,
+        max_token_length=args.max_token_length,
+        max_geometry_error=args.max_geometry_error,
+        token_dict_dir=args.token_dict_dir,
+        manifest_path=args.manifest,
+        fail_on_overlength=args.fail_on_overlength,
+        extractor_name=args.extractor_name,
+        num_workers=args.num_workers,
+        build_id=args.build_id,
+    )
 
     print(f"\n{'═' * 58}")
     print("  Pipeline complete!")

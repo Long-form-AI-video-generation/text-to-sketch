@@ -13,6 +13,7 @@ import numpy as np
 import torch
 
 from pipeline.stroke5 import Stroke5Transform
+from utils.preprocessing_manifest import iter_manifest_records
 from utils.tokenizer import decode_tokens
 
 
@@ -157,7 +158,7 @@ def load_reconstruction_render_metadata(
     project_root: str | Path | None = None,
     source_images_root: str | Path | None = None,
 ) -> dict[str, ReconstructionRenderMetadata]:
-    """Load source paths and canvas transforms from a preprocessing JSONL manifest."""
+    """Load source paths and canvas transforms from a preprocessing manifest."""
 
     manifest = Path(manifest_path)
     root = Path(project_root) if project_root is not None else Path.cwd()
@@ -168,48 +169,36 @@ def load_reconstruction_render_metadata(
     )
     metadata: dict[str, ReconstructionRenderMetadata] = {}
 
-    with manifest.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError as exc:
+    for record_number, record in iter_manifest_records(manifest):
+        if record.get("status") not in {None, "accepted"}:
+            continue
+        transform_payload = record.get("transform")
+        if not isinstance(transform_payload, Mapping):
+            continue
+        try:
+            transform = Stroke5Transform(**dict(transform_payload))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid transform in preprocessing manifest {manifest}:{record_number}"
+            ) from exc
+        source_image_path = _resolve_source_image_path(
+            record,
+            manifest=manifest,
+            project_root=root,
+            source_images_root=image_root,
+        )
+        render_metadata = ReconstructionRenderMetadata(
+            source_image_path=str(source_image_path) if source_image_path is not None else None,
+            canvas_transform=transform,
+        )
+        for sample_key in _record_sample_keys(record):
+            existing = metadata.get(sample_key)
+            if existing is not None and existing != render_metadata:
                 raise ValueError(
-                    f"Invalid JSON in preprocessing manifest {manifest}:{line_number}"
-                ) from exc
-            if record.get("status") not in {None, "accepted"}:
-                continue
-            transform_payload = record.get("transform")
-            if not isinstance(transform_payload, Mapping):
-                continue
-            try:
-                transform = Stroke5Transform(**dict(transform_payload))
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
-                    f"Invalid transform in preprocessing manifest {manifest}:{line_number}"
-                ) from exc
-
-            source_image_path = _resolve_source_image_path(
-                record,
-                manifest=manifest,
-                project_root=root,
-                source_images_root=image_root,
-            )
-            render_metadata = ReconstructionRenderMetadata(
-                source_image_path=(
-                    str(source_image_path) if source_image_path is not None else None
-                ),
-                canvas_transform=transform,
-            )
-            for sample_key in _record_sample_keys(record):
-                existing = metadata.get(sample_key)
-                if existing is not None and existing != render_metadata:
-                    raise ValueError(
-                        "Conflicting reconstruction metadata for "
-                        f"sample {sample_key!r} in {manifest}"
-                    )
-                metadata[sample_key] = render_metadata
+                    "Conflicting reconstruction metadata for "
+                    f"sample {sample_key!r} in {manifest}"
+                )
+            metadata[sample_key] = render_metadata
     return metadata
 
 

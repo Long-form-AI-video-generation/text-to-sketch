@@ -118,6 +118,26 @@ class ParallelPreprocessingDispatchTest(unittest.TestCase):
                     num_workers=2,
                 )
 
+    def test_invalid_build_ids_fail_before_claiming_output_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            sketches = root / "sketches"
+            sketches.mkdir()
+            (sketches / "sample.png").write_bytes(b"")
+            output = root / "build"
+            for build_id in ("", ".", "..", "../escape", "-run", "run/1", "run\n", "rún"):
+                with self.subTest(build_id=build_id):
+                    with self.assertRaisesRegex(ValueError, "build_id"):
+                        workflow.run_pipeline(
+                            sketches_dir=sketches,
+                            stroke5_dir=output / "stroke5",
+                            sketch_token_dir=root / "codebook",
+                            n_sketches=1,
+                            ordering="continuity",
+                            build_id=build_id,
+                        )
+                    self.assertFalse(output.exists())
+
     def test_manifest_replacement_is_atomic(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "manifest.jsonl"

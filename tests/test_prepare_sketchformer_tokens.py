@@ -51,6 +51,13 @@ class PrepareSketchformerTokensTest(unittest.TestCase):
 
         np.testing.assert_array_equal(actual, expected)
 
+    def test_token_loader_rejects_fractional_ids_instead_of_rounding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fractional.npz"
+            np.savez_compressed(path, tokens=np.asarray([1002, 1.5, 1003]))
+            with self.assertRaisesRegex(ValueError, "must contain integer IDs"):
+                load_token_file(path)
+
     def test_pair_search_quantizer_corrects_a_missing_small_motion(self) -> None:
         codebook = np.asarray(
             [[0.12, 0.0], [0.08, 0.0], [0.0, 0.0]],

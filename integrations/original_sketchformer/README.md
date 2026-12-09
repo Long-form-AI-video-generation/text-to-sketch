@@ -37,12 +37,13 @@ Build the GPU image:
 python scripts/integrations/sketchformer_codebase_finetune.py --sudo build-gpu-image
 ```
 
-Prepare legacy-compatible stroke3 chunks:
+Prepare legacy-compatible stroke3 chunks in a separate root from the native
+versioned dataset:
 
 ```bash
 python scripts/integrations/sketchformer_codebase_finetune.py --sudo prepare-data \
   --source-dir data/processed/stroke5 \
-  --target-dir data/processed/sketchformer-ready-data/stroke3 \
+  --target-dir data/processed/sketchformer-ready-data/stroke3-legacy \
   --n-chunks 10 \
   --n-classes 345
 ```

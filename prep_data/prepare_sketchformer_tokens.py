@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import argparse
-import filecmp
-import hashlib
+import fcntl
 import json
 import os
 import re
 import shutil
+import stat
+import tempfile
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,31 +20,30 @@ from typing import Any
 import numpy as np
 
 from prep_data.prepare_sketchformer import build_splits, chunk_sketch_data
-from prep_data.sketch_token.create_token_dict import get_token_dict_fingerprint, load_codebook_from_dir
-from utils.io import load_token_sequence_with_metadata
+from prep_data.sketch_token.create_token_dict import load_codebook_with_fingerprint
+from utils.io import load_token_sequence, load_token_sequence_with_metadata
 from utils.paths import DEFAULT_SKETCH_TOKEN_DIR, DEFAULT_STROKE5_DIR, PROCESSED_DATA_DIR
+from utils.preprocessing_manifest import iter_manifest_records
 from utils.tokenizer import encode_stroke5
 
 
+_MANIFEST_SCHEMA_VERSION = 3
+_DATASET_SCHEMA_VERSION = 3
+_PENDING_ACTIVATION = ".pending_activation"
+
+
 def load_stroke5_file(path: Path) -> np.ndarray:
-    data = np.load(path, allow_pickle=True)
-    if len(data.files) != 1:
-        raise ValueError(f"Expected one array in {path}, found {data.files}")
-    return np.asarray(data[data.files[0]], dtype=np.float32)
+    with np.load(path, allow_pickle=False) as data:
+        if len(data.files) != 1:
+            raise ValueError(f"Expected one array in {path}, found {data.files}")
+        values = data[data.files[0]]
+    if values.ndim != 2 or values.shape[1] != 5 or values.dtype.kind not in "iuf":
+        raise ValueError(f"Expected a numeric (n, 5) Stroke5 array in {path}")
+    return values.astype(np.float32, copy=False)
 
 
 def load_token_file(path: Path) -> np.ndarray:
-    data = np.load(path, allow_pickle=False)
-    if "tokens" in data.files:
-        values = data["tokens"]
-    elif len(data.files) == 1:
-        values = data[data.files[0]]
-    else:
-        raise ValueError(f"Expected a tokens array in {path}, found {data.files}")
-    tokens = np.asarray(values, dtype=np.int64)
-    if tokens.ndim != 1:
-        raise ValueError(f"Expected one-dimensional tokens in {path}, got {tokens.shape}")
-    return tokens
+    return load_token_sequence(path)
 
 
 def truncate_tokens(
@@ -84,56 +86,102 @@ def save_chunk(
     )
 
 
-def _snapshot_previous_build(target_path: Path) -> None:
-    meta_path = target_path / "meta.npz"
-    if not meta_path.is_file():
-        return
-    with np.load(meta_path, allow_pickle=True) as prev_meta:
-        if not bool(prev_meta["is_published"]) or "build_id" not in prev_meta:
-            raise ValueError(f"Cannot snapshot unpublished or unidentified dataset: {meta_path}")
-        prev_build_id = str(prev_meta["build_id"])
-        report_name = (
-            str(prev_meta["report_file"])
-            if "report_file" in prev_meta
-            else "preparation_report.json"
-        )
-        chunk_names = {
-            str(name)
-            for split in ("train", "valid", "test")
-            for name in prev_meta[f"{split}_chunks"]
-        }
-    for name in chunk_names:
-        if Path(name).name != name:
-            raise ValueError(f"Unsafe chunk name in previous metadata: {name}")
-        chunk_path = target_path / name
-        if not chunk_path.is_file():
-            raise FileNotFoundError(f"Cannot snapshot missing published chunk: {chunk_path}")
-
-    report_path = target_path / report_name
-    if not report_path.is_file():
-        raise FileNotFoundError(f"Cannot snapshot missing published report: {report_path}")
-    with report_path.open(encoding="utf-8") as report_file:
-        report_build_id = json.load(report_file).get("build_id")
-    if str(report_build_id) != prev_build_id:
+def _validate_build_id(build_id: Any) -> str:
+    if not isinstance(build_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", build_id):
         raise ValueError(
-            f"Cannot snapshot inconsistent report {report_path}: "
-            f"report build {report_build_id}, metadata build {prev_build_id}"
+            f"Invalid build ID {build_id!r}: expected a letter or digit followed by letters, digits, '.', '_' or '-'"
         )
+    return build_id
 
-    safe_prev_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", prev_build_id)
-    versions_dir = target_path / "versions" / safe_prev_id
-    versions_dir.mkdir(parents=True, exist_ok=True)
-    # Chunks are immutable. Retain only metadata and the report, using the
-    # target as the root when reopening an archived metadata version.
-    for source, archived in (
-        (meta_path, versions_dir / "meta.npz"),
-        (report_path, versions_dir / "preparation_report.json"),
-    ):
-        if archived.exists():
-            if not archived.is_file() or not filecmp.cmp(source, archived, shallow=False):
-                raise FileExistsError(f"Conflicting published snapshot: {archived}")
+
+def _active_build_id(active_meta: Path) -> str | None:
+    if not active_meta.exists() and not active_meta.is_symlink():
+        return None
+    if active_meta.is_symlink() or not active_meta.is_file():
+        raise ValueError(f"Invalid dataset metadata path {active_meta}; rebuild at a fresh --target-dir")
+    with np.load(active_meta, allow_pickle=False) as previous:
+        if (
+            "schema_version" not in previous.files
+            or previous["schema_version"].item() != _DATASET_SCHEMA_VERSION
+            or "is_published" not in previous.files
+            or previous["is_published"].item() is not True
+            or "format" not in previous.files
+            or previous["format"].item() != "tok_dict"
+            or "build_id" not in previous.files
+        ):
+            raise ValueError(
+                f"Cannot replace legacy or unpublished dataset {active_meta}; "
+                "rebuild it at a fresh --target-dir"
+            )
+        return _validate_build_id(previous["build_id"].item())
+
+
+@contextmanager
+def _stage_publication(target_path: Path, build_id: str) -> Iterator[Path]:
+    active_meta = target_path / "meta.npz"
+    versions_dir = target_path / "versions"
+    version_dir = versions_dir / build_id
+    # Lock the directory inode; interrupted publishers cannot leave a stale lock.
+    lock = os.open(target_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous_id = _active_build_id(active_meta)
+        if previous_id == build_id:
+            raise ValueError(f"Build ID {build_id} is already published; use a new build ID")
+        if versions_dir.is_symlink():
+            raise FileExistsError(f"Refusing to publish into a symlink: {versions_dir}")
+        if previous_id is not None:
+            previous_dir = versions_dir / previous_id
+            if previous_dir.is_symlink() or not (previous_dir / "meta.npz").is_file():
+                raise ValueError(f"Active build {previous_id} has no archived metadata in {previous_dir}")
+            # While it was active, root metadata proved this version had committed.
+            # Clear the marker before switching so its archive remains readable.
+            (previous_dir / _PENDING_ACTIVATION).unlink(missing_ok=True)
         else:
-            shutil.copy2(source, archived)
+            legacy_file = next(target_path.glob("train_*.npz"), None)
+            if legacy_file is None:
+                for name in ("valid.npz", "test.npz", "preparation_report.json"):
+                    path = target_path / name
+                    if path.exists() or path.is_symlink():
+                        legacy_file = path
+                        break
+            if legacy_file is not None:
+                raise FileExistsError(
+                    f"Unpublished output exists: {legacy_file}; rebuild at a fresh --target-dir"
+                )
+        versions_dir.mkdir(exist_ok=True)
+        if version_dir.exists() or version_dir.is_symlink():
+            if version_dir.is_symlink() or not (version_dir / _PENDING_ACTIVATION).is_file():
+                raise ValueError(f"Build ID {build_id} is already published or reserved at {version_dir}")
+            # A publisher was interrupted after moving its complete version, but
+            # before activation. It was never active and may be replaced.
+            shutil.rmtree(version_dir)
+
+        with tempfile.TemporaryDirectory(prefix=".staging_", dir=target_path) as staging:
+            staging_path = Path(staging)
+            staged_version = staging_path / "version"
+            staged_version.mkdir()
+            yield staged_version
+
+            candidate_meta = staging_path / "meta.npz"
+            shutil.copyfile(staged_version / "meta.npz", candidate_meta)
+            (staged_version / _PENDING_ACTIVATION).touch()
+            try:
+                os.rename(staged_version, version_dir)
+                os.replace(candidate_meta, active_meta)
+            finally:
+                # If activation consumed the candidate, the version is committed
+                # and must not be removed even if the caller was interrupted.
+                if not staged_version.exists() and candidate_meta.exists():
+                    shutil.rmtree(version_dir)
+    finally:
+        os.close(lock)
+
+
+def _sample_id(record: dict[str, Any]) -> str | None:
+    value = record.get("sample_id") or record.get("drawing_id") or record.get("id")
+    return str(value) if value is not None else None
+
 
 def discover_manifest(source_path: Path, manifest_arg: str | Path | None = None) -> Path | None:
     if manifest_arg:
@@ -158,38 +206,15 @@ def discover_manifest(source_path: Path, manifest_arg: str | Path | None = None)
 
 
 def load_manifest_records(manifest_path: Path) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
-    content = manifest_path.read_text(encoding="utf-8").strip()
-    if not content:
-        return []
-    if content.startswith("["):
-        try:
-            parsed = json.loads(content)
-            if isinstance(parsed, list):
-                records = parsed
-        except json.JSONDecodeError:
-            pass
-    if not records:
-        for line_no, line in enumerate(content.splitlines(), start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                records.append(json.loads(line))
-            except json.JSONDecodeError as err:
-                raise ValueError(
-                    f"Invalid JSON on line {line_no} in manifest {manifest_path}: {err}"
-                ) from err
-
+    records = [record for _, record in iter_manifest_records(manifest_path)]
     seen_ids: set[str] = set()
     duplicate_ids: list[str] = []
     for r in records:
-        sid = r.get("sample_id") or r.get("drawing_id") or r.get("id")
+        sid = _sample_id(r)
         if sid is not None:
-            sid_str = str(sid)
-            if sid_str in seen_ids:
-                duplicate_ids.append(sid_str)
-            seen_ids.add(sid_str)
+            if sid in seen_ids:
+                duplicate_ids.append(sid)
+            seen_ids.add(sid)
     if duplicate_ids:
         raise ValueError(f"Duplicate drawing IDs detected in manifest: {sorted(set(duplicate_ids))}")
 
@@ -197,25 +222,99 @@ def load_manifest_records(manifest_path: Path) -> list[dict[str, Any]]:
 
 
 def _resolve_sample_file(
-    source_path: Path, sample_id: str, record: dict[str, Any], *,
-    token_mode: bool, manifest_path: Path,
+    source_path: Path, sample_id: str, record: dict[str, Any], *, token_mode: bool,
 ) -> Path:
     key = "tokens_path" if token_mode else "stroke5_path"
     declared = record.get(key)
-    if declared:
+    versioned = record.get("schema_version") == _MANIFEST_SCHEMA_VERSION
+    if declared is None:
+        if versioned:
+            raise ValueError(f"Accepted versioned sample '{sample_id}' is missing {key}")
+        path = source_path / f"{sample_id}.npz"
+    else:
+        if not isinstance(declared, str) or not declared.strip():
+            raise ValueError(f"Invalid {key} for accepted sample '{sample_id}': {declared!r}")
         path = Path(declared)
-        if path.is_absolute():
-            return path
-        # Pipeline manifests may contain paths relative to the caller's working
-        # directory, while manually supplied manifests often use local paths.
-        candidates = (path, manifest_path.parent / path, source_path / path)
-        for candidate in candidates:
-            if candidate.is_file():
-                return candidate
-        return candidates[0]
-    if int(record.get("schema_version", 0)) >= 2:
-        raise ValueError(f"Accepted versioned sample '{sample_id}' is missing {key}")
-    return source_path / f"{sample_id}.npz"
+        if versioned and not path.is_absolute():
+            raise ValueError(f"Versioned {key} for accepted sample '{sample_id}' must be absolute")
+        path = source_path / path
+    resolved = path.resolve()
+    if not resolved.is_relative_to(source_path):
+        raise ValueError(
+            f"{key} for accepted sample '{sample_id}' resolves outside input root {source_path}: {path}"
+        )
+    return resolved
+
+
+def _manifest_inputs(
+    manifest_path: Path, source_path: Path, *, token_mode: bool, build_id: str | None,
+) -> tuple[list[tuple[Path, str, dict[str, Any]]], str | None]:
+    records = load_manifest_records(manifest_path)
+    accepted: list[tuple[str, dict[str, Any]]] = []
+    accepted_build_ids: set[str] = set()
+    for record in records:
+        versioned = "schema_version" in record
+        if versioned and record["schema_version"] != _MANIFEST_SCHEMA_VERSION:
+            raise ValueError(
+                f"Unsupported preprocessing manifest schema {record['schema_version']!r} in "
+                f"{manifest_path}; rerun preprocessing at a fresh output path"
+            )
+        status = record.get("status")
+        if status != "accepted" and not (status is None and not versioned and record.get("accepted") is True):
+            continue
+        sid = _sample_id(record)
+        if sid is None or not sid.strip():
+            raise ValueError("Accepted manifest record is missing sample_id")
+        if versioned:
+            required = ("sample_id", "build_id", "token_dictionary_sha256")
+            if token_mode:
+                required += ("tokens_sha256",)
+            for key in required:
+                value = record.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Accepted versioned sample '{sid}' requires a nonempty {key}")
+        recorded_id = record.get("build_id")
+        if recorded_id is not None:
+            accepted_build_ids.add(_validate_build_id(recorded_id))
+        accepted.append((sid, record))
+
+    if len(accepted_build_ids) > 1:
+        raise ValueError(
+            "Multiple distinct build IDs detected among accepted records in manifest: "
+            f"{sorted(accepted_build_ids)}. All accepted records must share a single consistent build_id."
+        )
+    manifest_build_id = next(iter(accepted_build_ids), None)
+    if manifest_build_id is not None:
+        if any(record.get("build_id") is None for _, record in accepted):
+            raise ValueError("Accepted records mix identified and unidentified build IDs")
+        if build_id is not None and build_id != manifest_build_id:
+            raise ValueError(
+                f"Build ID mismatch for accepted sample '{accepted[0][0]}': "
+                f"manifest recorded '{manifest_build_id}', expected '{build_id}'"
+            )
+    if len({"schema_version" in record for _, record in accepted}) > 1:
+        raise ValueError("Accepted records mix versioned and unversioned manifest schemas")
+
+    items: list[tuple[Path, str, dict[str, Any]]] = []
+    selected_files: dict[tuple[int, int], str] = {}
+    for sid, record in accepted:
+        path = _resolve_sample_file(source_path, sid, record, token_mode=token_mode)
+        try:
+            file_info = path.stat()
+        except FileNotFoundError:
+            file_info = None
+        if file_info is None or not stat.S_ISREG(file_info.st_mode):
+            raise FileNotFoundError(
+                f"Missing {'token' if token_mode else 'stroke5'} file for accepted sample '{sid}': {path}"
+            )
+        identity = (file_info.st_dev, file_info.st_ino)
+        if identity in selected_files:
+            raise ValueError(
+                f"Accepted samples '{selected_files[identity]}' and '{sid}' resolve to the same artifact: {path}"
+            )
+        selected_files[identity] = sid
+        items.append((path, sid, record))
+    return items, manifest_build_id
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -262,7 +361,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--manifest",
         default=None,
-        help="Path to manifest JSONL from preprocessing run.",
+        help="Preprocessing manifest; unversioned relative artifact paths are relative to the input directory.",
     )
     parser.add_argument(
         "--build-id",
@@ -283,18 +382,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.n_chunks <= 0:
         raise ValueError("--n-chunks must be positive")
 
-    source_path = Path(args.tokens_dir) if args.tokens_dir else Path(args.source_dir)
-    source_type = "preencoded_tokens" if args.tokens_dir else "stroke5"
-    overlength_policy = args.overlength_policy or (
-        "error" if args.tokens_dir else "truncate"
-    )
-    error_feedback = True if args.tokens_dir else bool(args.error_feedback)
+    token_mode = args.tokens_dir is not None
+    build_id = _validate_build_id(args.build_id) if args.build_id is not None else None
+    source_path = Path(args.tokens_dir if token_mode else args.source_dir).resolve()
+    source_type = "preencoded_tokens" if token_mode else "stroke5"
+    overlength_policy = args.overlength_policy or ("error" if token_mode else "truncate")
+    error_feedback = token_mode or bool(args.error_feedback)
     target_path = Path(args.target_dir)
     token_dict_dir = Path(args.token_dict_dir)
     target_path.mkdir(parents=True, exist_ok=True)
 
-    codebook, codebook_metadata = load_codebook_from_dir(token_dict_dir)
-    current_dict_fingerprint = get_token_dict_fingerprint(token_dict_dir)
+    codebook, current_dict_fingerprint = load_codebook_with_fingerprint(token_dict_dir / "codebook.npy")
+    with (token_dict_dir / "metadata.json").open(encoding="utf-8") as handle:
+        codebook_metadata = json.load(handle)
+    codebook_metadata["codebook_sha256"] = current_dict_fingerprint
     codebook_size = int(len(codebook))
     motion_token_offset = 1
     pad_token_id = 0
@@ -304,167 +405,61 @@ def main(argv: list[str] | None = None) -> int:
     vocab_size = codebook_size + 4
 
     manifest_path = discover_manifest(source_path, args.manifest)
-    manifest_records: list[dict[str, Any]] | None = None
     if manifest_path is not None:
-        manifest_records = load_manifest_records(manifest_path)
-
-    disk_files = sorted(source_path.rglob("*.npz")) if source_path.exists() else []
-
-    accepted_build_ids: set[str] = set()
-    if manifest_records is not None:
-        for r in manifest_records:
-            if r.get("status") != "accepted" and r.get("accepted") is not True:
-                continue
-            sid = r.get("sample_id") or r.get("drawing_id") or r.get("id")
-            if sid is None or not str(sid).strip():
-                raise ValueError("Accepted manifest record is missing sample_id")
-            if int(r.get("schema_version", 0)) >= 2:
-                if not r.get("sample_id"):
-                    raise ValueError("Accepted versioned manifest record is missing sample_id")
-                required = ["build_id", "token_dictionary_sha256"]
-                if args.tokens_dir:
-                    required.append("tokens_sha256")
-                for key in required:
-                    if not r.get(key):
-                        raise ValueError(f"Accepted versioned sample '{sid}' is missing {key}")
-        for r in manifest_records:
-            status = r.get("status")
-            is_accepted = (status == "accepted") or (r.get("accepted") is True)
-            if is_accepted:
-                bid = r.get("build_id")
-                if bid is not None and str(bid).strip():
-                    accepted_build_ids.add(str(bid).strip())
-
-        if len(accepted_build_ids) > 1:
-            raise ValueError(
-                f"Multiple distinct build IDs detected among accepted records in manifest: "
-                f"{sorted(accepted_build_ids)}. All accepted records must share a single consistent build_id."
-            )
-        if accepted_build_ids and any(
-            (r.get("status") == "accepted" or r.get("accepted") is True)
-            and not str(r.get("build_id") or "").strip()
-            for r in manifest_records
-        ):
-            raise ValueError("Accepted records mix identified and unidentified build IDs")
-
-        if args.build_id:
-            for r in manifest_records:
-                status = r.get("status")
-                is_accepted = (status == "accepted") or (r.get("accepted") is True)
-                if is_accepted:
-                    bid = r.get("build_id")
-                    if bid is not None and str(bid).strip() and str(bid).strip() != str(args.build_id):
-                        sid = r.get("sample_id") or r.get("drawing_id") or r.get("id")
-                        raise ValueError(
-                            f"Build ID mismatch for accepted sample '{sid}': "
-                            f"manifest recorded '{bid}', expected '{args.build_id}'"
-                        )
-
-        manifest_by_id: dict[str, dict[str, Any]] = {}
-        for r in manifest_records:
-            sid = r.get("sample_id") or r.get("drawing_id") or r.get("id")
-            if sid is not None:
-                manifest_by_id[str(sid)] = r
-
-        if args.tokens_dir and args.reject_unexpected_files:
-            run_build = args.build_id or next(iter(accepted_build_ids), None)
-            for disk_file in disk_files:
-                sample_id = disk_file.relative_to(source_path).with_suffix("").as_posix()
-                if sample_id not in manifest_by_id:
+        items_to_process, manifest_build_id = _manifest_inputs(
+            manifest_path, source_path, token_mode=token_mode, build_id=build_id,
+        )
+        build_id = build_id or manifest_build_id
+        if token_mode and args.reject_unexpected_files:
+            accepted_paths = {path for path, _, _ in items_to_process}
+            for disk_file in sorted(source_path.rglob("*.npz")):
+                if disk_file.resolve() not in accepted_paths:
                     raise ValueError(
-                        f"Unexpected untracked token file found on disk not listed in manifest: {disk_file}"
+                        f"Unexpected untracked token file found on disk outside accepted manifest records: {disk_file}"
                     )
-                _, embedded = load_token_sequence_with_metadata(disk_file)
-                if run_build and embedded.get("build_id") and str(embedded["build_id"]) != str(run_build):
-                    raise ValueError(
-                        f"Mixed token builds in shared directory: {disk_file} belongs to "
-                        f"{embedded['build_id']}, expected {run_build}"
-                    )
-
-        items_to_process: list[tuple[Path, str, dict[str, Any]]] = []
-        for r in manifest_records:
-            status = r.get("status")
-            is_accepted = (status == "accepted") or (r.get("accepted") is True)
-            if not is_accepted:
-                continue
-
-            sid = str(r.get("sample_id") or r.get("drawing_id") or r.get("id"))
-            expected_file = _resolve_sample_file(
-                source_path, sid, r, token_mode=bool(args.tokens_dir), manifest_path=manifest_path,
-            )
-            if not expected_file.is_file():
-                raise FileNotFoundError(
-                    f"Missing {'token' if args.tokens_dir else 'stroke5'} file for accepted sample '{sid}': {expected_file}"
-                )
-            items_to_process.append((expected_file, sid, r))
     else:
-        if args.tokens_dir and args.reject_unexpected_files:
+        if token_mode and args.reject_unexpected_files:
             raise ValueError(
                 f"No manifest found in or around {source_path} and --reject-unexpected-files is enabled. "
                 "A manifest is required to prevent data leakage."
             )
-        if not disk_files:
+        items_to_process = []
+        for path in sorted(source_path.rglob("*.npz")):
+            sid = path.relative_to(source_path).with_suffix("").as_posix()
+            items_to_process.append((_resolve_sample_file(source_path, sid, {}, token_mode=token_mode), sid, {}))
+        if not items_to_process:
             raise FileNotFoundError(f"No .npz files found in {source_path}")
-        items_to_process = [
-            (f, f.relative_to(source_path).with_suffix("").as_posix(), {})
-            for f in disk_files
-        ]
 
     prepared: list[tuple[np.ndarray, str]] = []
     rejected: list[dict[str, object]] = []
     for path, sample_id, record in items_to_process:
-        expected_tokens_sha256 = record.get("tokens_sha256") or record.get("token_sha256")
-        if args.tokens_dir and expected_tokens_sha256:
-            actual_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-            if actual_sha256 != str(expected_tokens_sha256):
-                raise ValueError(
-                    f"SHA-256 hash mismatch for token file {path}: "
-                    f"expected {expected_tokens_sha256}, got {actual_sha256}"
-                )
-
         rec_dict_sha256 = (
             record.get("token_dictionary_sha256")
             or record.get("token_dict_sha256")
             or record.get("codebook_sha256")
         )
-        if rec_dict_sha256 and current_dict_fingerprint:
-            if str(rec_dict_sha256) != current_dict_fingerprint:
+        if token_mode:
+            if rec_dict_sha256 and rec_dict_sha256 != current_dict_fingerprint:
                 raise ValueError(
                     f"Token dictionary fingerprint mismatch in manifest record for {sample_id}: "
                     f"manifest recorded {rec_dict_sha256}, current codebook is {current_dict_fingerprint}"
                 )
-
-        if args.build_id and record.get("build_id"):
-            if str(record["build_id"]) != str(args.build_id):
-                raise ValueError(
-                    f"Build ID mismatch for sample {sample_id}: "
-                    f"manifest recorded {record['build_id']}, expected {args.build_id}"
-                )
-
-        if args.tokens_dir:
-            tokens, embedded_meta = load_token_sequence_with_metadata(path)
-            versioned = int(record.get("schema_version", 0)) >= 2
-            if versioned:
-                for key in ("sample_id", "build_id", "token_dict_sha256"):
-                    if not embedded_meta.get(key):
-                        raise ValueError(f"Versioned token file {path} is missing {key}")
+            expected_digest = record.get("tokens_sha256") or record.get("token_sha256")
+            tokens, embedded_meta = load_token_sequence_with_metadata(path, expected_sha256=expected_digest)
+            versioned = record.get("schema_version") == _MANIFEST_SCHEMA_VERSION
             expected_fields = {
                 "sample_id": sample_id,
-                "build_id": record.get("build_id") or args.build_id,
-                "token_dict_sha256": rec_dict_sha256 or current_dict_fingerprint,
+                "build_id": build_id,
+                "token_dict_sha256": current_dict_fingerprint,
             }
             for key, expected in expected_fields.items():
-                if key in embedded_meta and expected and str(embedded_meta[key]) != str(expected):
+                embedded = embedded_meta.get(key)
+                if versioned and embedded is None:
+                    raise ValueError(f"Versioned token file {path} is missing {key}")
+                if embedded is not None and expected is not None and embedded != expected:
+                    field = "Token dictionary fingerprint" if key == "token_dict_sha256" else key
                     raise ValueError(
-                        f"{'Token dictionary fingerprint' if key == 'token_dict_sha256' else key} "
-                        f"mismatch in token file {path}: embedded {embedded_meta[key]}, expected {expected}"
-                    )
-            if "tokens_sha256" in embedded_meta:
-                actual_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-                if actual_sha256 != str(embedded_meta["tokens_sha256"]):
-                    raise ValueError(
-                        f"SHA-256 hash mismatch in embedded metadata for {path}: "
-                        f"embedded {embedded_meta['tokens_sha256']}, actual {actual_sha256}"
+                        f"{field} mismatch in token file {path}: embedded {embedded}, expected {expected}"
                     )
         else:
             tokens = encode_stroke5(
@@ -523,33 +518,12 @@ def main(argv: list[str] | None = None) -> int:
     valid_labels = [0] * len(valid_tokens)
     test_labels = [0] * len(test_tokens)
 
-    resolved_build_id = args.build_id
-    if not resolved_build_id and accepted_build_ids:
-        resolved_build_id = next(iter(accepted_build_ids))
-    if not resolved_build_id:
-        resolved_build_id = f"build_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-
-    safe_build_id = re.sub(r"[^a-zA-Z0-9_.-]", "_", resolved_build_id)
-    report_filename = f"preparation_report_{safe_build_id}.json"
-    active_meta = target_path / "meta.npz"
-    if active_meta.is_file():
-        with np.load(active_meta, allow_pickle=True) as previous:
-            if "build_id" not in previous or not bool(previous["is_published"]):
-                raise ValueError(f"Cannot replace unidentified or unpublished dataset: {active_meta}")
-            if str(previous["build_id"]) == resolved_build_id:
-                raise ValueError(
-                    f"Build ID {resolved_build_id} is already published; use a new build ID "
-                    "rather than overwriting active chunks"
-                )
-    else:
-        for name in ("valid.npz", "test.npz", "preparation_report.json"):
-            if (target_path / name).exists():
-                raise FileExistsError(
-                    f"Unpublished output exists: {target_path / name}; refusing to overwrite user data"
-                )
-    staging_dir = target_path / f".staging_{safe_build_id}_{uuid.uuid4().hex}"
-    staging_dir.mkdir(parents=True, exist_ok=False)
-    try:
+    if build_id is None:
+        build_id = f"build_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    version_prefix = f"versions/{build_id}"
+    report_name = "preparation_report.json"
+    report_path = f"{version_prefix}/{report_name}"
+    with _stage_publication(target_path, build_id) as staging_dir:
         train_chunks = chunk_sketch_data(
             list(zip(train_tokens, train_ids)),
             train_labels,
@@ -560,8 +534,8 @@ def main(argv: list[str] | None = None) -> int:
         for chunk_idx, (chunk_records, chunk_labels) in enumerate(train_chunks):
             chunk_tokens = [tokens for tokens, _ in chunk_records]
             chunk_ids = [sample_id for _, sample_id in chunk_records]
-            chunk_name = f"train_{chunk_idx:03}_{safe_build_id}.npz"
-            train_chunk_names.append(chunk_name)
+            chunk_name = f"train_{chunk_idx:03}.npz"
+            train_chunk_names.append(f"{version_prefix}/{chunk_name}")
             train_chunk_counts.append(len(chunk_tokens))
             save_chunk(
                 staging_dir / chunk_name,
@@ -570,58 +544,28 @@ def main(argv: list[str] | None = None) -> int:
                 chunk_ids,
             )
 
-        valid_chunk_name = f"valid_{safe_build_id}.npz"
-        test_chunk_name = f"test_{safe_build_id}.npz"
-        save_chunk(staging_dir / valid_chunk_name, valid_tokens, valid_labels, valid_ids)
-        save_chunk(staging_dir / test_chunk_name, test_tokens, test_labels, test_ids)
-
-        for chunk_name, expected_count in zip(train_chunk_names, train_chunk_counts):
-            staged_file = staging_dir / chunk_name
-            if not staged_file.is_file():
-                raise RuntimeError(f"Failed to generate staged chunk: {staged_file}")
-            with np.load(staged_file, allow_pickle=True) as check_data:
-                if len(check_data["x"]) != expected_count:
-                    raise RuntimeError(
-                        f"Staged chunk count mismatch in {staged_file}: expected {expected_count}, got {len(check_data['x'])}"
-                    )
-
-        for name, expected_count in [(valid_chunk_name, len(valid_tokens)), (test_chunk_name, len(test_tokens))]:
-            staged_file = staging_dir / name
-            if not staged_file.is_file():
-                raise RuntimeError(f"Failed to generate staged chunk: {staged_file}")
-            with np.load(staged_file, allow_pickle=True) as check_data:
-                if len(check_data["x"]) != expected_count:
-                    raise RuntimeError(
-                        f"Staged chunk count mismatch in {staged_file}: expected {expected_count}, got {len(check_data['x'])}"
-                    )
-
-        chunk_names = [*train_chunk_names, valid_chunk_name, test_chunk_name]
-        for name in chunk_names:
-            if (target_path / name).exists():
-                raise FileExistsError(
-                    f"Chunk name already exists: {target_path / name}; "
-                    "choose a distinct build ID to preserve previous data"
-                )
-        if (target_path / report_filename).exists():
-            raise FileExistsError(f"Published report already exists: {target_path / report_filename}")
+        save_chunk(staging_dir / "valid.npz", valid_tokens, valid_labels, valid_ids)
+        save_chunk(staging_dir / "test.npz", test_tokens, test_labels, test_ids)
+        valid_chunk_name = f"{version_prefix}/valid.npz"
+        test_chunk_name = f"{version_prefix}/test.npz"
 
         temp_meta = staging_dir / "meta.npz"
         np.savez(
             temp_meta,
-            schema_version=2,
+            schema_version=_DATASET_SCHEMA_VERSION,
             is_published=True,
-            build_id=resolved_build_id,
-            report_file=report_filename,
-            dictionary_fingerprint=current_dict_fingerprint or "",
-            train_chunks=np.asarray(train_chunk_names, dtype=object),
-            train_sample_ids=np.asarray(train_ids, dtype=object),
+            build_id=build_id,
+            report_file=report_path,
+            dictionary_fingerprint=current_dict_fingerprint,
+            train_chunks=np.asarray(train_chunk_names, dtype=str),
+            train_sample_ids=np.asarray(train_ids, dtype=str),
             train_chunk_counts=np.asarray(train_chunk_counts, dtype=np.int32),
-            valid_chunks=np.asarray([valid_chunk_name], dtype=object),
+            valid_chunks=np.asarray([valid_chunk_name]),
             valid_chunk_counts=np.asarray([len(valid_tokens)], dtype=np.int32),
-            valid_sample_ids=np.asarray(valid_ids, dtype=object),
-            test_chunks=np.asarray([test_chunk_name], dtype=object),
+            valid_sample_ids=np.asarray(valid_ids, dtype=str),
+            test_chunks=np.asarray([test_chunk_name]),
             test_chunk_counts=np.asarray([len(test_tokens)], dtype=np.int32),
-            test_sample_ids=np.asarray(test_ids, dtype=object),
+            test_sample_ids=np.asarray(test_ids, dtype=str),
             format="tok_dict",
             codebook_size=codebook_size,
             motion_token_offset=motion_token_offset,
@@ -644,8 +588,8 @@ def main(argv: list[str] | None = None) -> int:
         )
 
         report = {
-            "schema_version": 2,
-            "build_id": resolved_build_id,
+            "schema_version": _DATASET_SCHEMA_VERSION,
+            "build_id": build_id,
             "source_dir": str(source_path),
             "source_type": source_type,
             "manifest_path": str(manifest_path.resolve()) if manifest_path else None,
@@ -666,26 +610,12 @@ def main(argv: list[str] | None = None) -> int:
             "test_chunks": [test_chunk_name],
             "dictionary_fingerprint": current_dict_fingerprint,
         }
-        temp_report = staging_dir / "preparation_report.json"
-        temp_report.write_text(
+        (staging_dir / report_name).write_text(
             json.dumps(report, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
         )
 
-        if active_meta.is_file():
-            _snapshot_previous_build(target_path)
-
-        # New chunks and their report have unique filenames. Only the final
-        # metadata swap makes this verified version visible to readers.
-        for name in chunk_names:
-            os.link(staging_dir / name, target_path / name)
-        os.link(temp_report, target_path / report_filename)
-        os.replace(temp_meta, active_meta)
-    finally:
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-
-    print(f"Saved tok-dict Sketchformer data (build_id={resolved_build_id}) to {target_path}")
+    print(f"Saved tok-dict Sketchformer data (build_id={build_id}) to {target_path}")
     return 0
 
 

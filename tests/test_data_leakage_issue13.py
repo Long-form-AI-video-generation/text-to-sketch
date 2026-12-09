@@ -86,6 +86,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
             {
                 "sample_id": "picture_b",
                 "status": "rejected",
+                "accepted": True,
                 "build_id": "run_2",
                 "rejection_reason": "overlength",
             },
@@ -114,10 +115,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
         self.assertEqual(dataset[0]["sample_id"], "picture_a")
 
     def test_smaller_rebuild_ignores_stale_chunks_and_preserves_previous(self) -> None:
-        """Scenario 2: Initial build creates 4 chunks. Rebuild creates only 2 chunks.
-        Verify StrokeSequenceDataset loads only the 2 new chunks, ignores stale chunks,
-        and the previous build is snapshotted to versions/<prev_build_id>.
-        """
+        """A smaller rebuild only exposes its own chunks, but the first version remains readable."""
         tokens_dir = self.root / "tokens_rebuild"
         tokens_dir.mkdir(parents=True, exist_ok=True)
         target_dir = self.root / "chunks_rebuild"
@@ -153,6 +151,13 @@ class DataLeakageIssue13Test(unittest.TestCase):
         ds1 = StrokeSequenceDataset(target_dir, split="train")
         self.assertEqual(len(ds1), 12)
         self.assertEqual(len(ds1.files), 4)
+        first_version = target_dir / "versions" / "build_1"
+        first_meta = (first_version / "meta.npz").read_bytes()
+        self.assertEqual(first_meta, (target_dir / "meta.npz").read_bytes())
+        self.assertEqual(
+            len(StrokeSequenceDataset(target_dir, metadata_file="versions/build_1/meta.npz", split="train")),
+            12,
+        )
 
         run2_dir = self.root / "tokens_rebuild_run2"
         run2_dir.mkdir()
@@ -181,19 +186,18 @@ class DataLeakageIssue13Test(unittest.TestCase):
             "--build-id", "build_2",
         ])
 
-        self.assertTrue((target_dir / "train_000_build_1.npz").exists())
-        self.assertTrue((target_dir / "train_002_build_1.npz").exists())
-        self.assertTrue((target_dir / "train_003_build_1.npz").exists())
+        self.assertEqual(list(target_dir.glob("*.npz")), [target_dir / "meta.npz"])
+        self.assertEqual((first_version / "meta.npz").read_bytes(), first_meta)
 
         ds2 = StrokeSequenceDataset(target_dir, split="train")
         self.assertEqual(len(ds2), 4)
         self.assertEqual(len(ds2.files), 2)
-        self.assertEqual([f.name for f in ds2.files], ["train_000_build_2.npz", "train_001_build_2.npz"])
-
-        prev_snapshot = target_dir / "versions" / "build_1"
-        self.assertTrue(prev_snapshot.is_dir())
-        self.assertTrue((prev_snapshot / "meta.npz").is_file())
-        self.assertTrue((target_dir / "train_003_build_1.npz").is_file())
+        with np.load(target_dir / "meta.npz", allow_pickle=False) as meta:
+            registered_paths = meta["train_chunks"].tolist()
+            self.assertEqual([target_dir / path for path in registered_paths], ds2.files)
+            report = json.loads((target_dir / meta["report_file"].item()).read_text(encoding="utf-8"))
+        self.assertEqual(report["train_chunks"], registered_paths)
+        self.assertEqual(report["build_id"], "build_2")
         self.assertEqual(
             len(StrokeSequenceDataset(
                 target_dir,
@@ -274,7 +278,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
         target_dir = self.root / "chunks_hash_mismatch"
 
         fpath = tokens_dir / "s1.npz"
-        save_token_sequence(self._make_valid_tokens(8), fpath, token_dict_sha256=self.codebook_sha256, sample_id="s1")
+        fpath.write_bytes(b"not a NumPy archive")
 
         manifest_path = tokens_dir / "manifest.jsonl"
         manifest_path.write_text(
@@ -397,9 +401,11 @@ class DataLeakageIssue13Test(unittest.TestCase):
             json.dumps({
                 "sample_id": "sample_auto",
                 "status": "accepted",
+                "schema_version": 3,
                 "build_id": "auto_build_1",
+                "tokens_path": str(fpath),
                 "tokens_sha256": hashlib.sha256(fpath.read_bytes()).hexdigest(),
-                "token_dict_sha256": self.codebook_sha256,
+                "token_dictionary_sha256": self.codebook_sha256,
             }) + "\n",
             encoding="utf-8",
         )
@@ -520,7 +526,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
             "--build-id", "build_1",
         ])
 
-        chunk_b1 = target_dir / "train_000_build_1.npz"
+        chunk_b1 = StrokeSequenceDataset(target_dir, split="train").files[0]
         self.assertTrue(chunk_b1.is_file())
         b1_content = chunk_b1.read_bytes()
 
@@ -561,17 +567,16 @@ class DataLeakageIssue13Test(unittest.TestCase):
         self.assertTrue(chunk_b1.is_file())
         self.assertEqual(chunk_b1.read_bytes(), b1_content)
 
-        # Verify build_2 chunk is present under build-specific filename
-        chunk_b2 = target_dir / "train_000_build_2.npz"
+        ds = StrokeSequenceDataset(target_dir, split="train")
+        chunk_b2 = ds.files[0]
         self.assertTrue(chunk_b2.is_file())
 
-        # Verify active dataset now references build_2
-        ds = StrokeSequenceDataset(target_dir, split="train")
-        self.assertEqual([f.name for f in ds.files], ["train_000_build_2.npz"])
+        self.assertNotEqual(chunk_b1, chunk_b2)
+        self.assertEqual(chunk_b2.parent, target_dir / "versions" / "build_2")
         self.assertEqual(ds[0]["sample_id"], "s2")
 
 
-    def test_shared_directory_rejects_old_build_even_for_rejected_sample(self) -> None:
+    def test_shared_directory_rejects_leftover_rejected_artifact(self) -> None:
         source = self.root / "shared"
         source.mkdir()
         for sid, bid in (("current", "run2"), ("old", "run1")):
@@ -586,7 +591,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
             + json.dumps({"sample_id": "old", "status": "rejected", "build_id": "run2"}) + "\n",
             encoding="utf-8",
         )
-        with self.assertRaisesRegex(ValueError, "Mixed token builds"):
+        with self.assertRaisesRegex(ValueError, "Unexpected untracked token file.*old.npz"):
             prepare_tokens_main([
                 "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
                 "--target-dir", str(self.root / "shared_output"),
@@ -606,7 +611,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
             with self.subTest(embedded=embedded):
                 save_token_sequence(self._make_valid_tokens(), token_path, **embedded)
                 manifest_path.write_text(json.dumps({
-                    "schema_version": 2, "sample_id": "actual", "build_id": "build1",
+                    "schema_version": 3, "sample_id": "actual", "build_id": "build1",
                     "status": "accepted", "tokens_path": str(token_path),
                     "token_dictionary_sha256": self.codebook_sha256,
                     "tokens_sha256": hashlib.sha256(token_path.read_bytes()).hexdigest(),
@@ -623,8 +628,8 @@ class DataLeakageIssue13Test(unittest.TestCase):
         stroke_path = source / "actual.npz"
         np.savez_compressed(stroke_path, stroke5=np.asarray([[0.1, 0.1, 1, 0, 0]], dtype=np.float32))
         (source / "manifest.jsonl").write_text(json.dumps({
-            "schema_version": 2, "sample_id": "original_id", "status": "accepted",
-            "build_id": "stroke_build", "token_dictionary_sha256": self.codebook_sha256,
+            "schema_version": 3, "sample_id": "original_id", "status": "accepted",
+            "build_id": "stroke_build", "token_dictionary_sha256": "original_dictionary",
             "stroke5_path": str(stroke_path), "tokens_path": str(source / "nonexistent.npz"),
         }) + "\n", encoding="utf-8")
         target = self.root / "stroke_output"
@@ -634,11 +639,13 @@ class DataLeakageIssue13Test(unittest.TestCase):
             "--valid-frac", "0", "--test-frac", "0",
         ])
         self.assertEqual(StrokeSequenceDataset(target, split="train")[0]["sample_id"], "original_id")
+        with np.load(target / "meta.npz", allow_pickle=False) as meta:
+            self.assertEqual(meta["dictionary_fingerprint"].item(), self.codebook_sha256)
 
     def test_legacy_single_array_token_manifest_still_loads(self) -> None:
         source = self.root / "legacy_tokens"
         source.mkdir()
-        np.savez_compressed(source / "old.npz", self._make_valid_tokens())
+        np.savez_compressed(source / "old.npz", self._make_valid_tokens().astype(np.uint16))
         (source / "manifest.jsonl").write_text(
             json.dumps({"sample_id": "old", "status": "accepted"}) + "\n", encoding="utf-8",
         )
@@ -667,7 +674,7 @@ class DataLeakageIssue13Test(unittest.TestCase):
             "--valid-frac", "0", "--test-frac", "0",
         ]
         prepare_tokens_main(args)
-        chunk = target / "train_000_fixed.npz"
+        chunk = StrokeSequenceDataset(target, split="train").files[0]
         chunk_before = chunk.read_bytes()
         meta_before = (target / "meta.npz").read_bytes()
         with self.assertRaisesRegex(ValueError, "already published"):
@@ -683,14 +690,15 @@ class DataLeakageIssue13Test(unittest.TestCase):
             json.dumps({"sample_id": "a", "status": "accepted"}) + "\n", encoding="utf-8",
         )
         target = self.root / "copy_output"
-        real_link = os.link
+        real_write = Path.write_text
 
-        def fail_report_link(src, dst):
-            if str(dst).endswith(".json"):
+        def fail_report_write(path, *args, **kwargs):
+            if path.name == "preparation_report.json":
+                real_write(path, "{partial report", encoding="utf-8")
                 raise OSError("report publish failed")
-            return real_link(src, dst)
+            return real_write(path, *args, **kwargs)
 
-        with patch("prep_data.prepare_sketchformer_tokens.os.link", side_effect=fail_report_link):
+        with patch.object(Path, "write_text", new=fail_report_write):
             with self.assertRaisesRegex(OSError, "report publish failed"):
                 prepare_tokens_main([
                     "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
@@ -698,8 +706,10 @@ class DataLeakageIssue13Test(unittest.TestCase):
                     "--valid-frac", "0", "--test-frac", "0",
                 ])
         self.assertFalse((target / "meta.npz").exists())
+        self.assertFalse(list(target.glob("*.npz")))
+        self.assertFalse(list((target / "versions").iterdir()))
 
-    def test_new_build_can_publish_after_failed_metadata_swap(self) -> None:
+    def test_same_build_can_publish_after_failed_metadata_swap_and_interruption(self) -> None:
         target = self.root / "retry_output"
 
         def make_args(build_id: str) -> list[str]:
@@ -728,10 +738,15 @@ class DataLeakageIssue13Test(unittest.TestCase):
 
         prepare_tokens_main(make_args("first"))
         old_meta = (target / "meta.npz").read_bytes()
+        retry_args = make_args("interrupted")
+        version = target / "versions" / "interrupted"
+        interrupted_version = self.root / "interrupted_snapshot"
         real_replace = os.replace
 
         def fail_active_swap(src, dst):
             if Path(dst) == target / "meta.npz":
+                # Save the on-disk state a process exit at this point leaves behind.
+                shutil.copytree(version, interrupted_version)
                 raise OSError("metadata swap failed")
             return real_replace(src, dst)
 
@@ -740,17 +755,21 @@ class DataLeakageIssue13Test(unittest.TestCase):
             side_effect=fail_active_swap,
         ):
             with self.assertRaisesRegex(OSError, "metadata swap failed"):
-                prepare_tokens_main(make_args("interrupted"))
+                prepare_tokens_main(retry_args)
         self.assertEqual((target / "meta.npz").read_bytes(), old_meta)
+        self.assertFalse(version.exists())
         self.assertEqual(
             StrokeSequenceDataset(target, split="train")[0]["sample_id"],
             "sample_first",
         )
 
-        prepare_tokens_main(make_args("retry"))
+        shutil.copytree(interrupted_version, version)
+        with self.assertRaisesRegex(RuntimeError, "not published or build was interrupted"):
+            StrokeSequenceDataset(target, split="train", metadata_file="versions/interrupted/meta.npz")
+        prepare_tokens_main(retry_args)
         self.assertEqual(
             StrokeSequenceDataset(target, split="train")[0]["sample_id"],
-            "sample_retry",
+            "sample_interrupted",
         )
         self.assertEqual(
             StrokeSequenceDataset(
@@ -777,6 +796,97 @@ class DataLeakageIssue13Test(unittest.TestCase):
                 "--valid-frac", "0", "--test-frac", "0",
             ])
         self.assertEqual(legacy_alias.read_bytes(), b"user-owned")
+
+    def test_versioned_manifest_cannot_select_artifact_outside_input_root(self) -> None:
+        source = self.root / "bounded_input"
+        source.mkdir()
+        outside = self.root / "outside.npz"
+        save_token_sequence(
+            self._make_valid_tokens(), outside, build_id="build1",
+            token_dict_sha256=self.codebook_sha256, sample_id="outside",
+        )
+        alias = source / "outside.npz"
+        alias.symlink_to(outside)
+        manifest = source / "manifest.jsonl"
+        for artifact in (outside, alias):
+            with self.subTest(artifact=artifact):
+                manifest.write_text(json.dumps({
+                    "schema_version": 3, "sample_id": "outside", "status": "accepted",
+                    "build_id": "build1", "token_dictionary_sha256": self.codebook_sha256,
+                    "tokens_path": str(artifact),
+                    "tokens_sha256": hashlib.sha256(outside.read_bytes()).hexdigest(),
+                }), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "resolves outside input root"):
+                    prepare_tokens_main([
+                        "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
+                        "--target-dir", str(self.root / "bounded_output"),
+                    ])
+
+    def test_accepted_sample_ids_cannot_select_hard_links_to_one_file(self) -> None:
+        source = self.root / "duplicate_artifacts"
+        source.mkdir()
+        actual = source / "a.npz"
+        np.savez_compressed(actual, self._make_valid_tokens())
+        alias = source / "b.npz"
+        os.link(actual, alias)
+        (source / "manifest.jsonl").write_text(
+            "\n".join(json.dumps({"sample_id": sid, "status": "accepted"}) for sid in ("a", "b")),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "resolve to the same artifact"):
+            prepare_tokens_main([
+                "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
+                "--target-dir", str(self.root / "duplicate_artifacts_output"),
+            ])
+
+    def test_build_id_is_not_sanitized_or_trimmed(self) -> None:
+        source = self.root / "invalid_build_input"
+        source.mkdir()
+        np.savez_compressed(source / "a.npz", self._make_valid_tokens())
+        manifest = source / "manifest.jsonl"
+        entry = {"sample_id": "a", "status": "accepted"}
+        args = [
+            "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
+            "--target-dir", str(self.root / "invalid_build_output"),
+        ]
+        for build_id in ("../escape", ".", "..", " padded "):
+            with self.subTest(build_id=build_id):
+                manifest.write_text(json.dumps(entry), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid build ID"):
+                    prepare_tokens_main([*args, "--build-id", build_id])
+                manifest.write_text(json.dumps({**entry, "build_id": build_id}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Invalid build ID"):
+                    prepare_tokens_main(args)
+
+    def test_obsolete_manifest_and_flat_dataset_require_a_fresh_output(self) -> None:
+        source = self.root / "old_schema_input"
+        source.mkdir()
+        artifact = source / "a.npz"
+        save_token_sequence(
+            self._make_valid_tokens(), artifact, build_id="run", sample_id="a",
+            token_dict_sha256=self.codebook_sha256,
+        )
+        manifest = source / "manifest.jsonl"
+        target = self.root / "old_schema_output"
+        args = [
+            "--tokens-dir", str(source), "--token-dict-dir", str(self.token_dict_dir),
+            "--target-dir", str(target),
+        ]
+        entry = {
+            "sample_id": "a", "status": "accepted", "build_id": "run",
+            "tokens_path": str(artifact), "token_dictionary_sha256": self.codebook_sha256,
+            "tokens_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
+        }
+        manifest.write_text(json.dumps({**entry, "schema_version": 2}), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "rerun preprocessing at a fresh output path"):
+            prepare_tokens_main(args)
+        manifest.write_text(json.dumps({**entry, "schema_version": 3}), encoding="utf-8")
+        active_meta = target / "meta.npz"
+        np.savez(active_meta, schema_version=2, build_id="old", format="tok_dict", is_published=True)
+        before = active_meta.read_bytes()
+        with self.assertRaisesRegex(ValueError, "rebuild it at a fresh --target-dir"):
+            prepare_tokens_main(args)
+        self.assertEqual(active_meta.read_bytes(), before)
 
 
 if __name__ == "__main__":

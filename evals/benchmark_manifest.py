@@ -23,10 +23,12 @@ def _add_project_to_path() -> Path:
 
 PROJECT_ROOT = _add_project_to_path()
 
+from dataloaders.dataset_snapshot import DatasetSnapshot
 from evals.benchmark_common import (
     LENGTH_DEFINITION,
     length_bucket,
     length_bucket_range,
+    records_by_id,
 )
 
 
@@ -93,7 +95,7 @@ def annotate_sample(
 
 
 def build_manifest(
-    dataset_root: Path,
+    dataset_root: Path | DatasetSnapshot,
     split: str,
     *,
     train_pattern: str = "train_*.npz",
@@ -105,60 +107,33 @@ def build_manifest(
     pad_token_id: int = 0,
 ) -> list[dict[str, Any]]:
     """Build a manifest of annotated samples from npz files."""
-    import numpy as np
-
-    dataset_root = Path(dataset_root)
-    if not dataset_root.exists():
-        raise FileNotFoundError(f"Dataset root does not exist: {dataset_root}")
-
-    if (dataset_root / "meta.npz").is_file():
-        from dataloaders.stroke_sequence_dataset import StrokeSequenceDataset
-
-        files = StrokeSequenceDataset(
-            dataset_root,
-            split=split,
-            train_pattern=train_pattern,
-            valid_file=valid_file,
-            test_file=test_file,
-        ).files
-    elif split == "train":
-        files = sorted(dataset_root.glob(train_pattern))
-    elif split == "valid":
-        files = [dataset_root / valid_file]
-    elif split == "test":
-        files = [dataset_root / test_file]
-    else:
-        raise ValueError(f"Unknown split: {split}")
-
-    files = [f for f in files if f.exists()]
-    if not files:
-        raise FileNotFoundError(f"No {split} files found under {dataset_root}")
-
+    snapshot = (
+        dataset_root if isinstance(dataset_root, DatasetSnapshot)
+        else DatasetSnapshot(dataset_root)
+    )
+    files = snapshot.resolve_files(
+        split, train_pattern=train_pattern, valid_file=valid_file, test_file=test_file,
+    )
     records: list[dict[str, Any]] = []
-
-    for file_path in files:
-        with np.load(file_path, allow_pickle=True) as data:
-            sequences = data["x"]
-            for local_idx in range(len(sequences)):
-                sample_id = (
-                    str(data["sample_ids"][local_idx])
-                    if "sample_ids" in data
-                    else f"{file_path.stem}:{local_idx}"
-                )
-                record = annotate_sample(
-                    sample_id=sample_id,
-                    split=split,
-                    tokens=sequences[local_idx],
-                    sep_token_id=sep_token_id,
-                    eos_token_id=eos_token_id,
-                    sos_token_id=sos_token_id,
-                    pad_token_id=pad_token_id,
-                )
-                record["source_file"] = str(file_path.relative_to(dataset_root))
-                record["source_index"] = local_idx
-                records.append(record)
-
-    from evals.benchmark_common import records_by_id
+    for file_path, sequences, sample_ids in snapshot.iter_chunks(split, files):
+        for local_idx, sequence in enumerate(sequences):
+            sample_id = (
+                str(sample_ids[local_idx])
+                if sample_ids is not None
+                else f"{file_path.stem}:{local_idx}"
+            )
+            record = annotate_sample(
+                sample_id=sample_id,
+                split=split,
+                tokens=sequence,
+                sep_token_id=sep_token_id,
+                eos_token_id=eos_token_id,
+                sos_token_id=sos_token_id,
+                pad_token_id=pad_token_id,
+            )
+            record["source_file"] = str(file_path.relative_to(snapshot.root))
+            record["source_index"] = local_idx
+            records.append(record)
 
     records_by_id(records)
     return records
@@ -255,12 +230,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     dataset_root = PROJECT_ROOT / args.dataset_root
+    snapshot = DatasetSnapshot(dataset_root)
 
     all_records: list[dict[str, Any]] = []
     for split in args.splits:
         print(f"[manifest] processing split={split} from {dataset_root}")
         records = build_manifest(
-            dataset_root,
+            snapshot,
             split,
             sep_token_id=args.sep_token_id,
             eos_token_id=args.eos_token_id,
@@ -269,6 +245,7 @@ def main() -> int:
         )
         all_records.extend(records)
         print(f"  → {len(records)} samples")
+    records_by_id(all_records)
 
     manifest_path = PROJECT_ROOT / args.output
     write_manifest(all_records, manifest_path)

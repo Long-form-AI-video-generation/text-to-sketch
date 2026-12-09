@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import sys
 import tempfile
@@ -23,7 +25,7 @@ def _add_project_to_path() -> Path:
 _add_project_to_path()
 
 from pipeline.workflow import run_pipeline
-from utils.io import load_stroke5, load_token_sequence
+from utils.io import load_stroke5
 
 
 def _write_line_sketch(path: Path, *, index: int) -> None:
@@ -59,37 +61,65 @@ def _load_manifest(path: Path) -> list[dict[str, object]]:
 
 
 def _normalize_manifest(records: list[dict[str, object]]) -> list[dict[str, object]]:
-    normalized = []
-    for record in records:
-        item = dict(record)
-        item.pop("stroke5_path", None)
-        item.pop("tokens_path", None)
-        normalized.append(item)
-    return normalized
+    run_fields = {"build_id", "stroke5_path", "tokens_path", "tokens_sha256"}
+    return [{key: value for key, value in record.items() if key not in run_fields} for record in records]
 
 
-def _assert_archives_equal(
-    serial_dir: Path,
-    parallel_dir: Path,
+def _verify_run_archives(
+    root: Path,
+    records: list[dict[str, object]],
     *,
-    loader,
-) -> int:
-    serial_paths = sorted(serial_dir.rglob("*.npz"))
-    parallel_paths = sorted(parallel_dir.rglob("*.npz"))
-    serial_relative = [path.relative_to(serial_dir) for path in serial_paths]
-    parallel_relative = [path.relative_to(parallel_dir) for path in parallel_paths]
-    if serial_relative != parallel_relative:
-        raise AssertionError(
-            f"Archive paths differ: {serial_relative} != {parallel_relative}"
-        )
-    for serial_path, parallel_path in zip(serial_paths, parallel_paths):
-        np.testing.assert_array_equal(loader(serial_path), loader(parallel_path))
-    return len(serial_paths)
+    build_id: str,
+    codebook_sha256: str,
+) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    samples = {}
+    expected_paths = {"stroke5": set(), "tokens": set()}
+    for record in records:
+        sample_id = str(record["sample_id"])
+        if sample_id != Path(str(record["source_relative_path"])).with_suffix("").as_posix():
+            raise AssertionError(f"Sample ID does not match its source path: {record}")
+        if (
+            record["schema_version"] != 3
+            or record["build_id"] != build_id
+            or record["token_dictionary_sha256"] != codebook_sha256
+        ):
+            raise AssertionError(f"Invalid manifest provenance for {sample_id}: {record}")
+        if record["status"] != "accepted":
+            continue
+        if sample_id in samples:
+            raise AssertionError(f"Duplicate accepted sample: {sample_id}")
+
+        paths = {}
+        for kind in expected_paths:
+            path = root / kind / f"{sample_id}.npz"
+            if record[f"{kind}_path"] != str(path):
+                raise AssertionError(f"Unexpected {kind} path for {sample_id}: {record}")
+            expected_paths[kind].add(path)
+            paths[kind] = path
+
+        token_bytes = paths["tokens"].read_bytes()
+        if hashlib.sha256(token_bytes).hexdigest() != record["tokens_sha256"]:
+            raise AssertionError(f"Token archive hash does not match its manifest: {sample_id}")
+        with np.load(io.BytesIO(token_bytes), allow_pickle=False) as archive:
+            for key, expected in (
+                ("build_id", build_id),
+                ("sample_id", sample_id),
+                ("token_dict_sha256", codebook_sha256),
+            ):
+                if archive[key].shape != () or archive[key].item() != expected:
+                    raise AssertionError(f"Token archive {key} does not match its manifest: {sample_id}")
+            tokens = archive["tokens"]
+        samples[sample_id] = (load_stroke5(paths["stroke5"]), tokens)
+
+    for kind, paths in expected_paths.items():
+        if set((root / kind).rglob("*.npz")) != paths:
+            raise AssertionError(f"{kind} archives do not match accepted samples in {root}")
+    return samples
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmpdir:
-        root = Path(tmpdir)
+        root = Path(tmpdir).resolve()
         sketches = root / "sketches"
         codebook = root / "codebook"
         _write_codebook(codebook)
@@ -122,6 +152,7 @@ def main() -> int:
             stroke5_dir=serial_root / "stroke5",
             manifest_path=serial_root / "manifest.jsonl",
             num_workers=1,
+            build_id="serial",
         )
         serial_seconds = time.perf_counter() - serial_start
 
@@ -131,23 +162,25 @@ def main() -> int:
             stroke5_dir=parallel_root / "stroke5",
             manifest_path=parallel_root / "manifest.jsonl",
             num_workers=2,
+            build_id="parallel",
         )
         parallel_seconds = time.perf_counter() - parallel_start
 
         serial_records = _load_manifest(serial_root / "manifest.jsonl")
         parallel_records = _load_manifest(parallel_root / "manifest.jsonl")
+        codebook_sha256 = hashlib.sha256((codebook / "codebook.npy").read_bytes()).hexdigest()
+        serial_samples = _verify_run_archives(
+            serial_root, serial_records, build_id="serial", codebook_sha256=codebook_sha256
+        )
+        parallel_samples = _verify_run_archives(
+            parallel_root, parallel_records, build_id="parallel", codebook_sha256=codebook_sha256
+        )
         if _normalize_manifest(serial_records) != _normalize_manifest(parallel_records):
             raise AssertionError("Serial and parallel manifests differ")
-        stroke_count = _assert_archives_equal(
-            serial_root / "stroke5",
-            parallel_root / "stroke5",
-            loader=load_stroke5,
-        )
-        token_count = _assert_archives_equal(
-            serial_root / "tokens",
-            parallel_root / "tokens",
-            loader=load_token_sequence,
-        )
+        for sample_id, (serial_stroke, serial_tokens) in serial_samples.items():
+            parallel_stroke, parallel_tokens = parallel_samples[sample_id]
+            np.testing.assert_array_equal(serial_stroke, parallel_stroke)
+            np.testing.assert_array_equal(serial_tokens, parallel_tokens)
         statuses = [str(record["status"]) for record in serial_records]
         if statuses.count("accepted") != 6 or statuses.count("error") != 1:
             raise AssertionError(f"Unexpected manifest statuses: {statuses}")
@@ -158,8 +191,8 @@ def main() -> int:
             "attempted": len(serial_records),
             "accepted": statuses.count("accepted"),
             "errors": statuses.count("error"),
-            "stroke_archives": stroke_count,
-            "token_archives": token_count,
+            "stroke_archives": len(serial_samples),
+            "token_archives": len(serial_samples),
             "serial_seconds": serial_seconds,
             "parallel_seconds": parallel_seconds,
             "observed_speedup": serial_seconds / max(parallel_seconds, 1.0e-9),

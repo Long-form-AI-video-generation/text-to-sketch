@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -54,16 +55,15 @@ class FilterPipelineIsolationTest(unittest.TestCase):
             limit=None,
         )
         results = sketch_filter.filter_sketches(args)
-        sketch_filter.write_report(report_path, results)
         return output_dir, report_path, results
 
     def pipeline_run(self, run: str, sketches_dir: Path) -> Path:
         build_dir = self.root / run
         workflow.run_pipeline(
-            sketches_dir=sketches_dir,
-            stroke5_dir=build_dir / "stroke5",
-            sketch_token_dir=self.codebook_dir,
-            token_dict_dir=self.codebook_dir,
+            sketches_dir=Path(os.path.relpath(sketches_dir)),
+            stroke5_dir=Path(os.path.relpath(build_dir / "stroke5")),
+            sketch_token_dir=Path(os.path.relpath(self.codebook_dir)),
+            token_dict_dir=Path(os.path.relpath(self.codebook_dir)),
             n_sketches=2,
             ordering="continuity",
             build_id=run,
@@ -99,7 +99,7 @@ class FilterPipelineIsolationTest(unittest.TestCase):
         self.assertEqual([(record["sample_id"], record["build_id"], record["status"]) for record in records], [("a", "run_2", "accepted")])
         accepted = records[0]
         token_path = Path(accepted["tokens_path"])
-        self.assertEqual(accepted["schema_version"], 2)
+        self.assertEqual(accepted["schema_version"], 3)
         self.assertEqual(Path(accepted["stroke5_path"]), self.root / "run_2" / "stroke5" / "a.npz")
         self.assertEqual(token_path, self.root / "run_2" / "tokens" / "a.npz")
         self.assertEqual(accepted["tokens_sha256"], hashlib.sha256(token_path.read_bytes()).hexdigest())
@@ -107,6 +107,8 @@ class FilterPipelineIsolationTest(unittest.TestCase):
             self.assertEqual(str(archive["build_id"]), "run_2")
             self.assertEqual(str(archive["sample_id"]), "a")
             self.assertEqual(str(archive["token_dict_sha256"]), accepted["token_dictionary_sha256"])
+        self.assertEqual(Path(accepted["source_path"]), second_input / "a.png")
+        self.assertEqual(Path(accepted["token_dictionary_path"]), self.codebook_dir / "codebook.npy")
         self.assertFalse((self.root / "run_2" / "tokens" / "b.npz").exists())
         self.assertEqual(first_tokens.read_bytes(), old_bytes)
         self.assertEqual(first_manifest.read_bytes(), old_manifest)
@@ -164,6 +166,84 @@ class FilterPipelineIsolationTest(unittest.TestCase):
         self.assertFalse(args.output_dir.exists())
         self.assertEqual((first_input / "b.png").read_bytes(), old_image)
         self.assertEqual(first_report.read_bytes(), old_report)
+
+    def test_filter_report_cannot_share_a_copied_sketch_path(self) -> None:
+        output_dir = self.root / "fresh"
+        args = argparse.Namespace(
+            input_dir=self.input_dir,
+            output_dir=output_dir,
+            rejected_dir=self.root / "unused",
+            report_path=output_dir / "a.png",
+            max_points=2,
+            epsilon=0.5,
+            count="original",
+            foreground_threshold=40,
+            background="light",
+            action="copy-kept",
+            limit=None,
+        )
+        with self.assertRaisesRegex(ValueError, "overlap a sketch output"):
+            sketch_filter.filter_sketches(args)
+        self.assertFalse(output_dir.exists())
+
+    def test_report_claim_race_never_removes_input_sketches(self) -> None:
+        for action in ("move-rejected", "delete-rejected"):
+            with self.subTest(action=action):
+                args = argparse.Namespace(
+                    input_dir=self.input_dir,
+                    output_dir=self.root / f"{action}-output",
+                    rejected_dir=self.root / f"{action}-rejected",
+                    report_path=self.root / f"{action}.csv",
+                    max_points=2,
+                    epsilon=0.5,
+                    count="original",
+                    foreground_threshold=40,
+                    background="light",
+                    action=action,
+                    limit=None,
+                )
+                source = self.input_dir / "b.png"
+                original_image = source.read_bytes()
+                collect_sketches = sketch_filter.collect_sketches
+
+                def collect_and_claim(input_dir):
+                    paths = collect_sketches(input_dir)
+                    args.report_path.write_text("another run owns this report\n")
+                    return paths
+
+                with (
+                    patch.object(sketch_filter, "collect_sketches", side_effect=collect_and_claim),
+                    self.assertRaises(FileExistsError),
+                ):
+                    sketch_filter.filter_sketches(args)
+                self.assertEqual(source.read_bytes(), original_image)
+                self.assertEqual(args.report_path.read_text(), "another run owns this report\n")
+
+    def test_serial_centerline_fingerprints_the_dictionary_it_actually_uses(self) -> None:
+        codebook_path = self.codebook_dir / "codebook.npy"
+        original_sha256 = hashlib.sha256(codebook_path.read_bytes()).hexdigest()
+        original_codebook = np.load(codebook_path)
+        load = np.load
+        replacement_path = self.codebook_dir / "replacement.npy"
+        np.save(replacement_path, original_codebook + 1)
+
+        def replace_at_load(source, **kwargs):
+            replacement_path.replace(codebook_path)
+            return load(source, **kwargs)
+
+        def check_centers(*, codebook, **kwargs):
+            np.testing.assert_array_equal(codebook, original_codebook)
+            return self.accepted_sequence(**kwargs)
+
+        with (
+            patch.object(np, "load", side_effect=replace_at_load),
+            patch.object(workflow, "fit_centerline_sequence", side_effect=check_centers),
+        ):
+            manifest = self.pipeline_run("snapshot", self.input_dir)
+        records = [json.loads(line) for line in manifest.read_text().splitlines()]
+        self.assertEqual(
+            {record["token_dictionary_sha256"] for record in records}, {original_sha256}
+        )
 
     def test_pipeline_refuses_existing_output_manifest_and_interrupted_runs(self) -> None:
         sketches, _, _ = self.filter_run("run_1", 5)

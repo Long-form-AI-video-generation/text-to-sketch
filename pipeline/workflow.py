@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 import random
+import re
 import stat
 import tempfile
 import time
@@ -40,7 +41,11 @@ from pipeline.vectorization import (
     vectorize_image,
     vectorize_image_with_stats,
 )
-from prep_data.sketch_token.create_token_dict import build_codebook, save_codebook
+from prep_data.sketch_token.create_token_dict import (
+    build_codebook,
+    load_codebook_with_fingerprint,
+    save_codebook,
+)
 from utils.io import save_stroke5, save_token_sequence
 from utils.tokenizer import (
     ErrorFeedbackQuantizer,
@@ -119,7 +124,8 @@ def run_pipeline(
 ) -> None:
     """Run the default centerline preprocessing path or legacy contour path."""
 
-    all_sketches = sorted(Path(sketches_dir).rglob("*.png"))
+    sketches_dir = Path(sketches_dir).resolve()
+    all_sketches = sorted(path for path in sketches_dir.rglob("*.png") if path.is_file())
     if not all_sketches:
         raise FileNotFoundError(
             f"No sketches found in {sketches_dir}. Run the filter-sketches command first."
@@ -141,7 +147,7 @@ def run_pipeline(
     if vectorizer == "centerline":
         _run_centerline_pipeline(
             samples=samples,
-            sketches_dir=Path(sketches_dir),
+            sketches_dir=sketches_dir,
             stroke5_dir=Path(stroke5_dir),
             token_dict_dir=Path(token_dict_dir or sketch_token_dir),
             ordering=ordering,
@@ -151,7 +157,7 @@ def run_pipeline(
             max_geometry_error=float(max_geometry_error),
             manifest_path=Path(manifest_path) if manifest_path else None,
             fail_on_overlength=fail_on_overlength,
-            extractor_name=extractor_name or Path(sketches_dir).name,
+            extractor_name=extractor_name or sketches_dir.name,
             num_workers=int(num_workers),
             build_id=build_id,
         )
@@ -193,25 +199,34 @@ def _run_centerline_pipeline(
     if max_geometry_error < rdp_epsilon:
         raise ValueError("max_geometry_error must be >= rdp_epsilon")
 
-    codebook_path = token_dict_dir / "codebook.npy"
-    if not codebook_path.exists():
+    resolved_build_id = (
+        build_id
+        if build_id is not None
+        else f"build_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    )
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", resolved_build_id) is None:
+        raise ValueError(
+            "build_id must start with an ASCII letter or digit and contain only "
+            "letters, digits, '_', '.' or '-'"
+        )
+
+    codebook_path = (token_dict_dir / "codebook.npy").resolve()
+    try:
+        codebook, codebook_sha256 = load_codebook_with_fingerprint(codebook_path)
+    except FileNotFoundError as exc:
         raise FileNotFoundError(
             f"Released token dictionary not found: {codebook_path}. "
             "Run tts-create-sketch-token-dict first."
-        )
-    codebook = np.asarray(np.load(codebook_path), dtype=np.float32)
+        ) from exc
     if codebook.ndim != 2 or codebook.shape[1] != 2:
         raise ValueError(f"Expected codebook shape (K, 2), got {codebook.shape}")
-    codebook_sha256 = hashlib.sha256(codebook_path.read_bytes()).hexdigest()
 
-    resolved_build_id = (
-        str(build_id)
-        if build_id
-        else f"build_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
-    )
     token_dir = stroke5_dir.parent / "tokens"
     resolved_manifest = manifest_path or stroke5_dir.parent / "preprocessing_manifest.jsonl"
     _reserve_output_paths((stroke5_dir, token_dir), resolved_manifest)
+    stroke5_dir = stroke5_dir.resolve()
+    token_dir = token_dir.resolve()
+    resolved_manifest = resolved_manifest.resolve()
 
     records: list[dict[str, Any]] = []
     accepted = overlength = failed = 0
@@ -241,7 +256,6 @@ def _run_centerline_pipeline(
         limit_library_threads=effective_workers > 1,
         build_id=resolved_build_id,
     )
-    del codebook
 
     print(
         f"[pipeline] sketches={len(samples)} vectorizer=centerline "
@@ -254,9 +268,10 @@ def _run_centerline_pipeline(
     pool: ProcessPoolExecutor | None = None
     try:
         if effective_workers == 1:
-            _initialize_centerline_worker(worker_config)
+            _initialize_centerline_worker(worker_config, codebook)
             record_iterator = map(_process_centerline_sample, samples)
         else:
+            del codebook
             pool = ProcessPoolExecutor(
                 max_workers=effective_workers,
                 mp_context=multiprocessing.get_context("spawn"),
@@ -315,7 +330,9 @@ def _run_centerline_pipeline(
         raise RuntimeError(f"No sketches were accepted; see {resolved_manifest}")
 
 
-def _initialize_centerline_worker(config: _CenterlineWorkerConfig) -> None:
+def _initialize_centerline_worker(
+    config: _CenterlineWorkerConfig, codebook: np.ndarray | None = None
+) -> None:
     """Build the expensive codebook indexes once in each worker process."""
 
     global _CENTERLINE_WORKER_STATE
@@ -332,16 +349,11 @@ def _initialize_centerline_worker(config: _CenterlineWorkerConfig) -> None:
         except ImportError:
             thread_limiter = None
 
-    codebook_path = Path(config.codebook_path)
-    worker_sha256 = hashlib.sha256(codebook_path.read_bytes()).hexdigest()
-    if worker_sha256 != config.codebook_sha256:
-        raise ValueError("Token dictionary changed while workers were starting")
-    codebook = np.asarray(np.load(codebook_path), dtype=np.float32)
-    if codebook.shape != (config.codebook_size, 2):
-        raise ValueError(
-            "Worker codebook shape changed after validation: "
-            f"expected {(config.codebook_size, 2)}, got {codebook.shape}"
-        )
+    if codebook is None:
+        codebook, worker_sha256 = load_codebook_with_fingerprint(Path(config.codebook_path))
+        if worker_sha256 != config.codebook_sha256:
+            raise ValueError("Token dictionary changed while workers were starting")
+    codebook = np.asarray(codebook, dtype=np.float32)
     _CENTERLINE_WORKER_STATE = _CenterlineWorkerState(
         config=config,
         codebook=codebook,
@@ -363,7 +375,7 @@ def _process_centerline_sample(image_path: Path) -> dict[str, Any]:
     sketches_dir = Path(config.sketches_dir)
     relative = image_path.relative_to(sketches_dir)
     base_record: dict[str, Any] = {
-        "schema_version": 2,
+        "schema_version": 3,
         "build_id": config.build_id,
         "sample_id": relative.with_suffix("").as_posix(),
         "source_path": str(image_path),
@@ -580,9 +592,9 @@ def _available_cpu_count() -> int:
 def _reserve_output_paths(directories: tuple[Path, ...], manifest_path: Path | None = None) -> None:
     """Claim new output locations before processing; interrupted runs remain claimed."""
     resolved_dirs = tuple(directory.resolve() for directory in directories)
-    for index, directory in enumerate(resolved_dirs):
-        if directory.exists() or directory.is_symlink():
-            raise FileExistsError(f"Pipeline output already exists: {directory}. Choose a new --stroke5-dir.")
+    for index, (path, directory) in enumerate(zip(directories, resolved_dirs)):
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"Pipeline output already exists: {path}. Choose a new --stroke5-dir.")
         if any(
             directory == other or directory in other.parents or other in directory.parents
             for other in resolved_dirs[index + 1 :]

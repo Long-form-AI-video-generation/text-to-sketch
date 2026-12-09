@@ -53,6 +53,25 @@ class AtomicIoTest(unittest.TestCase):
             np.testing.assert_array_equal(io.load_stroke5(path), expected)
             self.assertFalse(list(path.parent.glob(".stroke5.npz.*")))
 
+    def test_raw_token_archives_never_unpickle_array_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "tokens.npz"
+            for payload in (
+                {"tokens": np.asarray([1, 2], dtype=object)},
+                {"tokens": np.asarray([1, 2]), "extra": np.asarray([object()], dtype=object)},
+            ):
+                with self.subTest(member=next(reversed(payload))):
+                    np.savez_compressed(path, **payload)
+                    with self.assertRaisesRegex(ValueError, "Object arrays cannot be loaded"):
+                        io.load_token_sequence_with_metadata(path)
+
+    def test_token_provenance_cannot_be_an_array(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "tokens.npz"
+            np.savez_compressed(path, tokens=[1, 2], build_id=["build_1"])
+            with self.assertRaisesRegex(ValueError, "'build_id' must be a nonempty string"):
+                io.load_token_sequence_with_metadata(path)
+
 
 if __name__ == "__main__":
     unittest.main()

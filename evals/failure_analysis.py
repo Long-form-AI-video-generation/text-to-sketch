@@ -30,6 +30,7 @@ def _add_project_to_path() -> Path:
 
 PROJECT_ROOT = _add_project_to_path()
 
+from dataloaders.dataset_snapshot import DatasetSnapshot
 from evals.conversion_fidelity import evaluate_logits_files
 from evals.benchmark_common import length_bucket, normalize_bucket, records_by_id
 
@@ -502,41 +503,25 @@ def analyze_codebook(
     codebook = np.load(codebook_path)
     codebook_size = len(codebook)
 
-    if (dataset_root / "meta.npz").is_file():
-        from dataloaders.stroke_sequence_dataset import StrokeSequenceDataset
-
-        files = StrokeSequenceDataset(dataset_root, split=split).files
-    elif split == "train":
-        files = sorted(dataset_root.glob("train_*.npz"))
-    elif split == "valid":
-        files = [dataset_root / "valid.npz"]
-    elif split == "test":
-        files = [dataset_root / "test.npz"]
-    else:
-        raise ValueError(f"Unknown split: {split}")
-
-    files = [f for f in files if f.exists()]
-    if not files:
-        raise FileNotFoundError(f"No {split} files found under {dataset_root}")
+    snapshot = DatasetSnapshot(dataset_root)
+    files = snapshot.resolve_files(split)
 
     special_tokens = {pad_token_id, sep_token_id, sos_token_id, eos_token_id}
     usage_counts = np.zeros(codebook_size, dtype=np.int64)
     total_motion_tokens = 0
 
-    for file_path in files:
-        with np.load(file_path, allow_pickle=True) as data:
-            sequences = data["x"]
-            for seq in sequences:
-                tokens = np.asarray(seq, dtype=np.int64)
-                motion_mask = np.ones(len(tokens), dtype=bool)
-                for st in special_tokens:
-                    motion_mask &= tokens != st
-                motion_tokens = tokens[motion_mask]
-                adjusted = motion_tokens - motion_token_offset
-                valid = (adjusted >= 0) & (adjusted < codebook_size)
-                for idx in adjusted[valid]:
-                    usage_counts[idx] += 1
-                total_motion_tokens += int(valid.sum())
+    for _, sequences, _ in snapshot.iter_chunks(split, files):
+        for seq in sequences:
+            tokens = np.asarray(seq, dtype=np.int64)
+            motion_mask = np.ones(len(tokens), dtype=bool)
+            for st in special_tokens:
+                motion_mask &= tokens != st
+            motion_tokens = tokens[motion_mask]
+            adjusted = motion_tokens - motion_token_offset
+            valid = (adjusted >= 0) & (adjusted < codebook_size)
+            for idx in adjusted[valid]:
+                usage_counts[idx] += 1
+            total_motion_tokens += int(valid.sum())
 
     used_entries = int(np.sum(usage_counts > 0))
     dead_entries = codebook_size - used_entries
